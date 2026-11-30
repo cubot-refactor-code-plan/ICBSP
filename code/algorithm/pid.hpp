@@ -98,25 +98,6 @@ public:
    */
   struct Config
   {
-    /**
-     * @brief 按序构造配置（参数顺序 = 字段顺序）
-     */
-    Config(float kp_ = 0.0f, float ki_ = 0.0f, float kd_ = 0.0f, float out_max_ = 0.0f, float p_max_ = 0.0f,
-           float i_max_ = 0.0f, float d_max_ = 0.0f, float f_max_ = 0.0f, float i_sep_ = 0.0f,
-           DiffMode diff_mode_ = DiffMode::DIFF_FEEDBACK)
-      : kp(kp_),
-        ki(ki_),
-        kd(kd_),
-        out_max(out_max_),
-        p_max(p_max_),
-        i_max(i_max_),
-        d_max(d_max_),
-        f_max(f_max_),
-        i_sep(i_sep_),
-        diff_mode(diff_mode_)
-    {
-    }
-
     float kp;       ///< 比例项系数
     float ki;       ///< 积分项系数
     float kd;       ///< 微分项系数
