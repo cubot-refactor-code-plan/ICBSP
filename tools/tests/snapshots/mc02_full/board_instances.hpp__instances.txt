@@ -10,3 +10,6 @@
   X(bsp_uart10)
 #define ICBSP_SPI_INSTANCES(X) \
   X(bsp_spi2)
+#define ICBSP_EXTI_INSTANCES(X) \
+  X(bsp_exti_GYRO_ACC_INT) \
+  X(bsp_exti_GYRO_GYRO_INT)

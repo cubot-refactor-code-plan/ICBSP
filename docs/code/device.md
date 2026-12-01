@@ -21,6 +21,7 @@
 | `sensor/device_bmi088.hpp/.cpp` | BMI088 IMU + VQF 姿态 | `BspSpiDevice`、`VQF` | `DeviceBmi088`、`Bmi088RawData` |
 | `sensor/device_wt102.hpp` | WT102 单轴陀螺仪（Z 轴加速度 / 角速度 / 航向角） | `BspUartT` | `DeviceWt102T<Uart>` |
 | `remote/device_r9ds.hpp` | R9DS 遥控接收机（SBUS） | `BspUartT` | `DeviceR9dsT<Uart>` |
+| `input/device_key.hpp` | 按键：轮询 GPIO / EXTI，毫秒制消抖与长短按 | `BspGpio` 或 `BspGpioExti` | `DeviceKeyT<Input>` |
 | `actuator/device_servo.hpp/.cpp` | 舵机（脉宽控制） | `BspPwm` | `DeviceServo` |
 | `actuator/device_buzzer.hpp/.cpp` | 无源蜂鸣器 | `BspPwm` | `DeviceBuzzer` |
 | `screen/iic_oled.hpp/.cpp` | I²C OLED 显示屏（SSD1306，常见 0.96 寸 128×64） | 宿主 CubeMX 的 `I2C_HandleTypeDef` | `IicOled` |
@@ -211,6 +212,30 @@ inline DeviceR9dsT<decltype(bsp_uart3)> rc(bsp_uart3);
 - `update(timeout_ms)` 把串口里攒的字节解成通道值，要在某个任务里周期调用（本类不建任务）；控制逻辑读 `get_rc()`（摇杆 / 旋钮 −100 ~ +100，开关给挡位）
 - `is_online()` 同时看三条：帧超时、失控保护位、连续丢帧，失控保护时怎么处置由上层决定；单看 `is_frame_lost()` / `is_failsafe()` 也可以
 - `update()` 在别的任务里跑时用 `snapshot(Rc &, uint16_t *raw)` 读（评审 F5）；诊断计数 `byte_cnt` / `frame_cnt` 是 `uint32_t`（N34）
+
+---
+
+## 4.5 input/ — 按键
+
+### DeviceKeyT&lt;Input&gt;
+
+一个模板类，传 `BspGpio` 就是轮询，传 `BspGpioExti` 就是中断输入，状态机是同一套：
+
+```cpp
+// EXTI（.ioc 里带标签的 EXTI 引脚，选进 gpio_exti 后由 integrate.py 生成 bsp_exti_KEY）
+inline DeviceKeyT<decltype(bsp_exti_KEY)> key(bsp_exti_KEY,
+    {.active_low = true, .debounce_ms = 15U, .long_press_ms = 1000U});
+
+// 轮询纯 GPIO
+inline DeviceKeyT<BspGpio> key2({.port = GPIOA, .pin = GPIO_PIN_0},
+    {.active_low = true, .debounce_ms = 20U, .long_press_ms = 800U});
+```
+
+- 时间参数都是**毫秒**，`update()` 每 10~20 ms 调一次，周期就是判定分辨率
+- 事件：`PRESS`（去抖确认按下）、`SHORT`（阈值内松开）、`LONG`（按住满阈值，每次按下只触发一次），一次 `update()` 只返回一个，优先级 `PRESS > LONG > SHORT`
+- 两种输入都不产生“松开”事件；EXTI 模式下松手靠 `update()` 采样电平发现，所以 EXTI 只配上升沿也能用，配双边沿会让按下判定更快
+- EXTI 模式下若两次 `update()` 之间完成了按下 + 松开，边沿计数 +2，按一次点击上报 `PRESS`（SHORT 丢弃）
+- `init()` 以当前电平作为初始稳定态：上电就按住不会产生 `PRESS`
 
 ---
 

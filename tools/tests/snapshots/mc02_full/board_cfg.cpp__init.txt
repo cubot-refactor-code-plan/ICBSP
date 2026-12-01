@@ -8,6 +8,10 @@
   ICBSP_CHECK(bsp_uart10.init() == Status::OK);
   ICBSP_CHECK(bsp_spi2.init() == Status::OK);
   ICBSP_CHECK(bsp_pwm_tim12_ch2.init() == Status::OK);
+  ICBSP_CHECK(bsp_exti_GYRO_ACC_INT.init() == Status::OK);
+  ICBSP_CHECK(bsp_exti_GYRO_GYRO_INT.init() == Status::OK);
   ICBSP_CHECK(imu_bmi088_acc_spi.init() == Status::OK);
   ICBSP_CHECK(imu_bmi088_gyro_spi.init() == Status::OK);
   ICBSP_CHECK(imu_bmi088.init() == Status::OK);
+  bsp_exti_GYRO_ACC_INT.set_isr_handler(&imu_bmi088_acc_int_isr, &imu_bmi088);
+  bsp_exti_GYRO_GYRO_INT.set_isr_handler(&imu_bmi088_gyro_int_isr, &imu_bmi088);

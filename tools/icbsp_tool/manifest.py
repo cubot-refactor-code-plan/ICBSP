@@ -89,13 +89,18 @@ def validate(m):
         for prm in d.get("params", []):
             bad += _check_param(f"{where}.params", prm)
             keys.add(prm.get("key"))
-        allowed = keys | DEVICE_BUILTINS
+        allowed = keys | DEVICE_BUILTINS | {
+            f"{n['key']}_label" for n in d.get("needs", []) if n.get("kind") == "gpio_exti"
+        }
         frags = d.get("define", []) + d.get("extern", []) + d.get("init", []) + [e["call"] for e in d.get("exti", [])]
         for frag in frags + d.get("notes", []):
             for name in _fields(frag) - allowed:
                 bad.append(f"{where}: 片段里的占位符 {{{name}}} 没有来源")
         for e in d.get("exti", []):
-            if e.get("pin") not in keys:
+            pin = str(e.get("pin", ""))
+            # EXTI 绑定用原始引脚标签（xxx_label），needs 里存的是实例名
+            ok = pin in keys or (pin.endswith("_label") and pin[: -len("_label")] in keys)
+            if not ok:
                 bad.append(f"{where}.exti: pin {e.get('pin')} 不是 needs 里的键")
         for sw in d.get("switches", []):
             if sw not in switches:

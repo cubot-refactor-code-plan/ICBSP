@@ -18,6 +18,7 @@
  *     | `ICBSP_UART_INSTANCES` | `code/bsp/bsp_uart.cpp`                     | UART 的 HAL 回调按句柄找到实例   |
  *     |                      | `code/tasks/sys_task.cpp`                   | 串口收发补救巡检                 |
  *     | `ICBSP_SPI_INSTANCES`  | `code/bsp/bsp_spi.cpp`                      | SPI 的 HAL 回调按句柄找到实例    |
+ *     | `ICBSP_EXTI_INSTANCES` | `code/bsp/bsp_gpio_exti.cpp`                | EXTI 回调按引脚找到 `BspGpioExti` |
  *
  *   做法是编译期展开：`ICBSP_CAN_INSTANCES(X)` 展开成 `X(bsp_can1) X(bsp_can2)`，
  *   调用方把 `X` 定义成一段代码，于是“对每个实例做同一件事”，中断里也没有间接跳转。
@@ -57,7 +58,9 @@
  *
  * UART 清单：① HAL 的 UART 回调按句柄找到对应实例；② sys_task 每 10 ms 巡检它们的收发健康度。
  * SPI 清单：没有实例时宏体写成空注释，展开后什么都不产生。
- * 三个清单在下面的生成区里（tools/integrate.py 按接入选择生成；手写工程直接改）。
+ * EXTI 清单：`HAL_GPIO_EXTI_Callback` 按引脚找到对应实例；不在清单里的引脚转到
+ * 弱函数 `icbsp_unhandled_exti()`。宿主**不能再定义** `HAL_GPIO_EXTI_Callback`。
+ * 四个清单在下面的生成区里（tools/integrate.py 按接入选择生成；手写工程直接改）。
  */
 // <ICBSP-GEN instances>
 #if ICBSP_CAN_MODULE_ENABLED
@@ -72,6 +75,8 @@
   X(bsp_uart1)
 
 #define ICBSP_SPI_INSTANCES(X) /* 无 */
-// </ICBSP-GEN instances 74316d39>
+
+#define ICBSP_EXTI_INSTANCES(X) /* 无 */
+// </ICBSP-GEN instances 69f7c748>
 
 #endif // __BOARD_INSTANCES_HPP__

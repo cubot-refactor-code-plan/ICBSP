@@ -7,3 +7,4 @@
   X(bsp_uart5) \
   X(bsp_uart8)
 #define ICBSP_SPI_INSTANCES(X) /* 无 */
+#define ICBSP_EXTI_INSTANCES(X) /* 无 */

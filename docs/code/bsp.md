@@ -17,7 +17,7 @@
 | `bsp_spi.hpp/.cpp` | SPI 主机 + 片选设备封装 | `BspSpi`、`BspSpiDevice` |
 | `bsp_pwm.hpp/.cpp` | PWM 输出（占空比 / 脉宽 / 频率） | `BspPwm` |
 | `bsp_gpio.hpp` | GPIO 读写（纯头文件，`constexpr` 构造） | `BspGpio` |
-| `bsp_key.hpp/.cpp` | 按键消抖 + 中断 | `BspKey` |
+| `bsp_gpio_exti.hpp/.cpp` | GPIO 外部中断：边沿计数 + 可选 ISR 处理函数；`HAL_GPIO_EXTI_Callback` 按 `ICBSP_EXTI_INSTANCES` 分发 | `BspGpioExti` |
 | `bsp_encoder.hpp/.cpp` | 编码器（定时器编码器模式）增量读取 | `BspEncoder` |
 | `bsp_dwt.hpp/.cpp` | DWT 计时：64 位时间轴、微秒 / 纳秒延时、周期耗时统计 | `BspDwt`、`bsp_dwt` |
 | `bsp_series.hpp` | 库内唯一包含 HAL 的地方：按系列选 `stm32h7xx_hal.h` / `stm32f4xx_hal.h`，把 H7 / F4 的命名差异收成宏 | `ICBSP_SERIES_H7` / `ICBSP_SERIES_F4` |
@@ -167,12 +167,12 @@ inline BspPwm bsp_pwm_buzzer(
 - 32 位定时器（TIM2 / 5 / 23 / 24）ARR = 0xFFFFFFFF 时周期计数是 2^32，`get_period_cnt()` 返回 `uint64_t`。
 - 没有默认构造（必须给 Config）。
 
-### BspGpio / BspKey / BspEncoder
+### BspGpio / BspGpioExti / BspEncoder
 
 | 类 | 构造 | 常用 |
 | --- | --- | --- |
 | `BspGpio` | `{port, pin}`，`constexpr` | `set() / reset() / toggle() / set_level(bool) / get_level()` |
-| `BspKey` | `{port, pin, active_low, ...}` | `init()` 开中断，`is_pressed()` 读稳定态 |
+| `BspGpioExti` | `{port, pin}`，`constexpr` | `init()` 校验清单；`get_level()` 读电平；`get_edges()` 累计触发次数；`get_last_tick()` 最近边沿 tick（只在未注册处理函数时更新）；`set_isr_handler(fn, ctx)` 注册带类型的处理函数，`clear_isr_handler()` 退回计数模式 |
 | `BspEncoder` | `{htim, ...}` | `init()`，`read_delta()` 取本周期增量，`get_position()` 累计值，`reset()` 清零；增量按计数器位宽回绕算，CubeMX 的 Period 必须是计数器最大值：16 位定时器 0xFFFF、32 位定时器 0xFFFFFFFF，否则 `init()` 返回 `BAD_ARG`（N37） |
 
 ### BspDwt

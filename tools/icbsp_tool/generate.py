@@ -15,7 +15,7 @@ import re
 
 from . import selection as S
 
-KIND_ORDER = ("can", "uart", "spi", "pwm", "encoder")
+KIND_ORDER = ("can", "uart", "spi", "pwm", "encoder", "gpio_exti")
 HEADER = "// 由 tools/integrate.py 按 .ioc 与接入选择生成：要改就改选择后重新运行；手改本区会被检测到、拒绝覆盖"
 
 
@@ -75,7 +75,7 @@ class Generator:
             if c["kind"] not in kinds:
                 kinds.append(c["kind"])
         per = self.m["peripherals"]
-        cube = sorted({per[k]["cubemx_header"][self.series] for k in kinds})
+        cube = sorted({per[k]["cubemx_header"][self.series] for k in kinds} - {"main.h"})
         lib = sorted({per[k]["include"] for k in kinds} | {"bsp/bsp_dwt.hpp"} | {self.m["devices"][d["type"]]["include"] for d in self.devices()})
         lines = [HEADER, '#include "bsp/bsp_series.hpp" // IWYU pragma: keep', '#include "main.h"         // IWYU pragma: keep（GPIO 标签宏）']
         lines += [f'#include "{h}"' for h in cube]
@@ -111,7 +111,7 @@ class Generator:
             if macro:
                 lists.setdefault(macro, []).append(c["instance"])
         lines = [HEADER]
-        for macro in ("ICBSP_CAN_INSTANCES", "ICBSP_UART_INSTANCES", "ICBSP_SPI_INSTANCES"):
+        for macro in ("ICBSP_CAN_INSTANCES", "ICBSP_UART_INSTANCES", "ICBSP_SPI_INSTANCES", "ICBSP_EXTI_INSTANCES"):
             names = lists.get(macro, [])
             if not names:
                 lines.append(f"#define {macro}(X) /* 无 */")
@@ -148,8 +148,12 @@ class Generator:
             f[prm["key"]] = _lit(v, prm)
         for need in spec["needs"]:
             v = (d.get("needs") or {}).get(need["key"])
-            if need["kind"] in ("gpio_out", "gpio_exti"):
+            if need["kind"] == "gpio_out":
                 f[need["key"]] = v or ""
+            elif need["kind"] == "gpio_exti":
+                # 实例名给设备构造用；原始标签给 _GPIO_Port / _Pin 宏和 EXTI 绑定用
+                f[need["key"]] = self.instance_of(v) if v else ""
+                f[need["key"] + "_label"] = v or ""
             else:
                 f[need["key"]] = self.instance_of(v) if v else ""
         return f
@@ -157,8 +161,15 @@ class Generator:
     def device_init(self):
         lines = []
         for d in self.devices():
+            spec = self.m["devices"][d["type"]]
             f = self.device_fmt(d)
-            lines += [l.format(**f) for l in self.m["devices"][d["type"]]["init"]]
+            lines += [l.format(**f) for l in spec["init"]]
+            # 设备用到 EXTI：把处理函数挂到对应的 BspGpioExti 上（必须在 init() 之后、中断到来之前）
+            for e in spec.get("exti", []):
+                label = f.get(e["pin"])
+                if label:
+                    inst = self.m["peripherals"]["gpio_exti"]["instance"].format(label=label)
+                    lines.append(f"{inst}.set_isr_handler(&{e['handler'].format(**f)}, &{d['name']});")
         return lines
 
     def device_externs(self):
@@ -179,34 +190,39 @@ class Generator:
             lines += [l.format(**f) for l in spec["define"]]
         return "\n".join(lines)
 
-    def exti_calls(self):
-        """[(引脚标签, 调用)]"""
+    def exti_bindings(self):
+        """[(EXTI 实例名, 处理函数名, 设备名, 调用语句)]"""
         out = []
         for d in self.devices():
             f = self.device_fmt(d)
             for e in self.m["devices"][d["type"]].get("exti", []):
-                pin = f.get(e["pin"])
-                if pin:
-                    out.append((pin, e["call"].format(**f)))
+                label = f.get(e["pin"])
+                if not label:
+                    continue
+                inst = self.m["peripherals"]["gpio_exti"]["instance"].format(label=label)
+                out.append((inst, e["handler"].format(**f), d["name"], e["call"].format(**f)))
         return out
 
     def callbacks(self):
-        calls = self.exti_calls()
+        """设备 EXTI 处理函数：定义在 board_init() 之前，由 init 区的 set_isr_handler() 注册
+
+        签名带具体设备类型（decltype(name)），和 set_isr_handler() 的模板参数对得上，
+        手写 cast 写错会在编译期报错。
+        """
+        binds = self.exti_bindings()
         lines = [HEADER]
-        if not calls:
+        if not binds:
             return "\n".join(lines)
-        lines += [
-            "/**",
-            " * @brief EXTI 回调：库不占用它，生成的设备的数据就绪中断由这里转给设备",
-            " * @note 宿主别处不要再定义 HAL_GPIO_EXTI_Callback（会重复定义）；还要处理别的 EXTI 时，把本区删掉、手写一份。",
-            " */",
-            'extern "C" void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin)',
-            "{",
-            "  BaseType_t woken = pdFALSE;",
-        ]
-        for k, (pin, call) in enumerate(calls):
-            lines += [f"  {'if' if k == 0 else 'else if'} (GPIO_Pin == {pin}_Pin)", "  {", f"    {call}", "  }"]
-        lines += ["  portYIELD_FROM_ISR(woken);", "}"]
+        for _inst, handler, name, call in binds:
+            lines += [
+                "/**",
+                f" * @brief {handler}：EXTI 里转给设备",
+                " */",
+                f"static void {handler}(decltype({name}) *ctx, BaseType_t *woken)",
+                "{",
+                f"  {call}",
+                "}",
+            ]
         return "\n".join(lines)
 
     def generated_names(self):
