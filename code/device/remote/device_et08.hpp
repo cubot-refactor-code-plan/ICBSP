@@ -15,6 +15,7 @@
  *       【通信设置】→【PPM/W.BUS】或【接收机端口设置】里切到 W.BUS 模式（W.BUS 兼容 S.BUS），
  *       接收机 LED **绿色常亮** = W.BUS 模式工作正常、红色常亮 = 无信号。
  *       发射机 8 通道；SA / SD 两挡、SB / SC 三挡，开关与通道的对应关系都可在【通用功能】→【通道设置】改。
+ *       说明书「舵机连接位置（固定翼）」的系统默认设置里 CH5 = 起落架 = **SD**（直升机 / 多旋翼模型的 CH5 默认不接开关）。
  *
  * @note SBUS 帧：100000 bps、8 数据位、偶校验、2 停止位、**反相 TTL**；
  *       一帧 25 字节 = 0x0F 帧头 + 22 字节通道数据（16 通道 × 11 bit，小端）+ flags + 帧尾。
@@ -33,10 +34,10 @@
  *       | CH2 | 摇杆（ch1） | `ch2` | |
  *       | CH3 | 摇杆（ch2） | `ch3` | 默认是油门通道 |
  *       | CH4 | 摇杆（ch3） | `ch4` | |
- *       | CH5 | 未用 | `ch5` | 旧工程没解析（sD 恒为 0） |
- *       | CH6 | SA 两挡（sA） | `switch_a` | 旧工程 sA = 1（解锁）↔ UP |
- *       | CH7 | SB 三挡（s1） | `switch_b` | 旧工程 s1：1 ↔ UP、3 ↔ MID、2 ↔ DOWN |
- *       | CH8 | SC 三挡（s2） | `switch_c` | 旧工程 s2：同上 |
+ *       | CH5 | SD 两挡（sD） | `switch_d` | sD |
+ *       | CH6 | SA 两挡（sA） | `switch_a` | sA = 1（解锁）↔ UP |
+ *       | CH7 | SB 三挡（s1） | `switch_b` | s1：1 ↔ UP、3 ↔ MID、2 ↔ DOWN |
+ *       | CH8 | SC 三挡（s2） | `switch_c` | s2：同上 |
  *
  * @note 两套量别混用：`get_raw_channels()` 是协议原始值（353 / 1024 / 1694）；
  *       `get_rc()` 是语义值（连续通道约 −100 ~ +100，开关给挡位），**写控制逻辑用这一套**。
@@ -55,6 +56,7 @@
 #define __DEVICE_ET08_HPP__
 
 #include "bsp/bsp_series.hpp" // IWYU pragma: keep（HAL 模块开关 / 系列桥接）
+#include "service/system/status_code.hpp"
 
 // 宿主工程没在 CubeMX 里开 UART（HAL_UART_MODULE_ENABLED 未定义）时，本模块整体不参与编译
 #ifdef HAL_UART_MODULE_ENABLED
@@ -154,7 +156,7 @@ public:
     int16_t ch2;      ///< CH2 摇杆
     int16_t ch3;      ///< CH3 摇杆（默认油门）
     int16_t ch4;      ///< CH4 摇杆
-    int16_t ch5;      ///< CH5（旧工程未用；分配了开关的话也按连续值给出）
+    Switch  switch_d; ///< CH5 SD 两挡开关：只会是 UP / DOWN（要连续值看 get_raw_channels()[4]）
     Switch  switch_a; ///< CH6 SA 两挡开关：只会是 UP / DOWN
     Switch  switch_b; ///< CH7 SB 三挡开关：UP / MID / DOWN
     Switch  switch_c; ///< CH8 SC 三挡开关：UP / MID / DOWN
@@ -280,8 +282,8 @@ private:
 
   Uart &_uart; ///< 被解析的串口（不拥有）
 
-  /// 最近一帧的遥控器语义值（未收到帧 = 通道回中位；SA 取 DOWN = 旧工程的“未解锁”，SB / SC 取 MID = 旧工程初值 3）
-  Rc       _rc {0, 0, 0, 0, 0, Switch::DOWN, Switch::MID, Switch::MID};
+  /// 最近一帧的遥控器语义值（未收到帧 = 通道回中位；SD / SA 取 DOWN（SA 的 DOWN = 旧工程的“未解锁”），SB / SC 取 MID = 旧工程初值 3）
+  Rc       _rc {0, 0, 0, 0, Switch::DOWN, Switch::DOWN, Switch::MID, Switch::MID};
   uint16_t _raw[CHANNEL_NUM] {};  ///< 最近一帧的原始通道值（协议侧）；还没收到帧时由构造函数填中位
   uint8_t  _frame[FRAME_SIZE] {}; ///< 正在拼的帧
   uint32_t _fill = 0U;            ///< 已拼到第几个字节，0 = 还没进入帧
@@ -512,8 +514,8 @@ void DeviceEt08T<Uart>::_parse_frame(const uint8_t *frame)
   _rc.ch2 = _to_rc_value(_raw[1]);
   _rc.ch3 = _to_rc_value(_raw[2]);
   _rc.ch4 = _to_rc_value(_raw[3]);
-  _rc.ch5 = _to_rc_value(_raw[4]);
 
+  _rc.switch_d = _to_switch_2pos(_raw[4]); // CH5 SD 两挡
   _rc.switch_a = _to_switch_2pos(_raw[5]); // CH6 SA 两挡
   _rc.switch_b = _to_switch_3pos(_raw[6]); // CH7 SB 三挡
   _rc.switch_c = _to_switch_3pos(_raw[7]); // CH8 SC 三挡
