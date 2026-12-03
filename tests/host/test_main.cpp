@@ -226,6 +226,17 @@ void test_rls()
   CHECK(rls.update(MatrixF32<2, 1>::from_array(xd), MatrixF32<1, 1>::from_array(yd)) == Status::BAD_ARG);
   CHECK(rls.get_reject_count() == 1U);
   CHECK(rls.omega()[0][0] == a0);
+  // set_omega()：只改 Ω，P 不变；非有限值不写入
+  const float cov00 = rls.covariance()[0][0];
+  const float om[2] = {1.0f, 0.5f};
+  CHECK(rls.set_omega(MatrixF32<2, 1>::from_array(om)) == Status::OK);
+  CHECK(rls.omega()[0][0] == 1.0f && rls.omega()[1][0] == 0.5f);
+  CHECK(rls.covariance()[0][0] == cov00);
+  const float om_nan[2] = {NAN, 0.0f};
+  CHECK(rls.set_omega(MatrixF32<2, 1>::from_array(om_nan)) == Status::BAD_ARG);
+  CHECK(rls.omega()[0][0] == 1.0f);
+  Rls<2, 1> not_init;
+  CHECK(not_init.set_omega(MatrixF32<2, 1>::from_array(om)) == Status::NOT_INIT);
   // 参数非法
   Rls<2, 1> bad(Rls<2, 1>::Config(1.5f, 1000.0f));
   CHECK(bad.init() == Status::BAD_ARG);
