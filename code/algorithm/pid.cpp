@@ -143,6 +143,20 @@ float PID::calc(float target, float feedback, float delta_feedback)
   return apply_limits_and_output();
 }
 
+void PID::set_integral(float value)
+{
+  if (!isfinite(value))
+  {
+    return;
+  }
+  const float i_max = (_config.i_max == 0.0f) ? _config.out_max : _config.i_max;
+  if (i_max != 0.0f)
+  {
+    value = fminf(fmaxf(value, -i_max), i_max);
+  }
+  _term.i_term = value;
+}
+
 void PID::reset()
 {
   _input    = PidInput();

@@ -259,6 +259,15 @@ public:
   /** @brief 积分累加当前是否被暂停 */
   bool is_integral_held() const { return _integral_hold; }
 
+  /** @brief 当前积分项（已限幅的值，与输出同单位） */
+  float get_integral() const { return _term.i_term; }
+
+  /**
+   * @brief 改写积分项（按 i_max 限幅，i_max = 0 时跟随 out_max），下一次 calc() 从它开始累加
+   * @note 多个 PID 的积分之间有约束时（例如逐轮速度环去掉与合力无关的分量），由上层在 calc() 之后修正；非有限值不写入
+   */
+  void set_integral(float value);
+
   /** @brief PID 最近一拍的输入与原始输出（供波形 / 调试读取） */
   struct Data
   {

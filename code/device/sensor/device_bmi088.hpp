@@ -10,7 +10,7 @@
  * @details BMI088 是两颗独立的芯片：加速度计与陀螺仪各有片选、各有寄存器表，挂在同一条 SPI 总线上。
  *          本类绑定两个 BspSpiDevice（不拥有），负责上电配置、读数换算、姿态解算与数据就绪中断计数。
  *          与 DjiMotor 一样，读数存在对象内部并由库自动刷新：Config::auto_update = true（默认）时，init() 建一个内部任务，
- *          每次陀螺仪数据就绪就刷新一帧；用户直接读 snapshot() / get_data()（IMU 通用数据 ImuData，imu_definition.hpp）、
+ *          每次陀螺仪数据就绪就刷新一帧；用户直接读 snapshot() / get_data()（IMU 通用数据 ImuData，imu_definition.hpp；两者都是同一帧的拷贝）、
  *          get_raw_data()（寄存器原始值）、get_temperature()（芯片温度）。
  *          Config::attitude = true（默认）时，内部任务每帧再用 VQF（algorithm/observer/vqf.hpp，六轴：陀螺仪 + 加速度计，带陀螺仪零偏估计）
  *          解算姿态，和 gyro / acc 一起写进 ImuData 的 quaternion / euler_angle / euler_radian。
@@ -220,23 +220,28 @@ public:
   void snapshot(ImuData &data, Bmi088RawData *raw = nullptr) const;
 
   /**
-   * @brief 获取只读 IMU 通用数据
-   * @return 内部 ImuData 的常量引用。
-   * @warning 返回实时引用而非快照：自动刷新时多个字段可能来自相邻两帧；需要同一帧的数据用 snapshot()。
+   * @brief 获取 IMU 通用数据（同一帧的拷贝，同 snapshot()）
+   * @return ImuData 的值拷贝，在临界区内取得，各字段来自同一帧。
+   * @note 原来返回内部数据的实时引用，自动刷新时多个字段可能来自相邻两帧（调用方容易漏掉 @warning），现在改为值拷贝。
+   *       拷贝一百多字节、在临界区内完成；高频读取多个字段时仍建议先 snapshot() 到局部变量再用。
    */
-  const ImuData &get_data() const
+  ImuData get_data() const
   {
-    return _data;
+    ImuData data;
+    snapshot(data);
+    return data;
   }
 
   /**
-   * @brief 获取 BMI088 寄存器原始值
-   * @return 内部 Bmi088RawData 的常量引用。
-   * @warning 同 get_data()。
+   * @brief 获取 BMI088 寄存器原始值（同一帧的拷贝，同 snapshot() 的 raw）
+   * @return Bmi088RawData 的值拷贝，在临界区内取得。
    */
-  const Bmi088RawData &get_raw_data() const
+  Bmi088RawData get_raw_data() const
   {
-    return _raw_data;
+    ImuData       data;
+    Bmi088RawData raw;
+    snapshot(data, &raw);
+    return raw;
   }
 
   /** @brief 芯片温度，单位：°C（芯片约每 1.28 s 更新一次；update() 成功过之前为 0） */
