@@ -278,6 +278,22 @@ private:
   template <uint32_t R, uint32_t C>
   static bool all_finite(const MatrixF32<R, C> &m);
 
+  /** @brief out += A·S·Aᵀ，S 对称；A 为雅可比、大部分是 0，跳过它的零元素（运算量约 2·nnz(A)·X，稠密时同两次矩阵乘法） */
+  template <uint32_t K>
+  static void add_congruence(const MatrixF32<X_DIM, K> &a, const MatrixF32<K, K> &s, MatrixF32<X_DIM, X_DIM> &out);
+
+  /** @brief P ← (P + Pᵀ)/2，抵消舍入造成的不对称 */
+  static void symmetrize(MatrixF32<X_DIM, X_DIM> &p);
+
+  /**
+   * @brief Joseph 形式 (I − K·H)·P·(I − K·H)ᵀ + K·R·Kᵀ，并对称化；pht = P·Hᵀ
+   * @note 与逐个相乘代数上等价、对任意 K 成立，只是先展开：P₁ = P − K·(P·Hᵀ)ᵀ，结果 = P₁ − (P₁·Hᵀ − K·R)·Kᵀ，
+   *       运算量从 2·X³ 降到约 4·M·X²（不构造 I − K·H）。
+   */
+  template <uint32_t M>
+  MatrixF32<X_DIM, X_DIM> joseph(const MatrixF32<X_DIM, M> &pht, const MatrixF32<M, X_DIM> &h_x, const MatrixF32<X_DIM, M> &k,
+                                 const MatrixF32<M, M> &r) const;
+
   Config                  _config;          ///< 配置（模型函数、噪声参数、周期，set_*() 改的就是它）
   bool                    _init = false;    ///< init() 是否成功过
   MatrixF32<X_DIM, 1>     _x;               ///< 状态估计
@@ -359,8 +375,10 @@ Status FilterEkf<X_DIM, U_DIM, Z_DIM>::predict(const MatrixF32<U_DIM, 1> &u)
 
   // 先算到局部变量，全部有限才写回
   const MatrixF32<X_DIM, 1> x = _config.f(_x, u, _config.dt);
-  MatrixF32<X_DIM, X_DIM>   p = f_x * _p * f_x.transpose() + f_w * _config.q * f_w.transpose();
-  p                           = (p + p.transpose()) * 0.5f;
+  MatrixF32<X_DIM, X_DIM>   p;
+  add_congruence(f_x, _p, p);
+  add_congruence(f_w, _config.q, p);
+  symmetrize(p);
 
   if (!all_finite(x) || !all_finite(p))
   {
@@ -408,10 +426,7 @@ Status FilterEkf<X_DIM, U_DIM, Z_DIM>::update(const MatrixF32<Z_DIM, 1> &z)
   const MatrixF32<X_DIM, Z_DIM> k = pht * s_inv;
   const MatrixF32<X_DIM, 1>     x = _x + k * (z - _config.h(_x, _config.dt));
 
-  // Joseph 形式，再对称化抵消舍入
-  const MatrixF32<X_DIM, X_DIM> i_kh = MatrixF32<X_DIM, X_DIM>::identity() - k * h_x;
-  MatrixF32<X_DIM, X_DIM>       p    = i_kh * _p * i_kh.transpose() + k * vrv * k.transpose();
-  p                                  = (p + p.transpose()) * 0.5f;
+  const MatrixF32<X_DIM, X_DIM> p = joseph(pht, h_x, k, vrv);
 
   if (!all_finite(x) || !all_finite(p))
   {
@@ -467,9 +482,7 @@ Status FilterEkf<X_DIM, U_DIM, Z_DIM>::update(const MatrixF32<M, 1> &z, const Ma
   const MatrixF32<X_DIM, 1> x = _x + k * (z - hx);
 
   // Joseph 形式对任意 K 都成立（冻结时的 K 不是最优增益，不能用 (I − K·H)·P 的简化式）
-  const MatrixF32<X_DIM, X_DIM> i_kh = MatrixF32<X_DIM, X_DIM>::identity() - k * h_x;
-  MatrixF32<X_DIM, X_DIM>       p    = i_kh * _p * i_kh.transpose() + k * r * k.transpose();
-  p                                  = (p + p.transpose()) * 0.5f;
+  const MatrixF32<X_DIM, X_DIM> p = joseph(pht, h_x, k, r);
 
   if (!all_finite(x) || !all_finite(p))
   {
@@ -501,6 +514,82 @@ float FilterEkf<X_DIM, U_DIM, Z_DIM>::calc_nis(const MatrixF32<M, 1> &z, const M
   const MatrixF32<M, 1> nu  = z - hx;
   const float           nis = (nu.transpose() * s_inv * nu)[0][0];
   return isfinite(nis) ? nis : -1.0f;
+}
+
+template <uint32_t X_DIM, uint32_t U_DIM, uint32_t Z_DIM>
+template <uint32_t K>
+void FilterEkf<X_DIM, U_DIM, Z_DIM>::add_congruence(const MatrixF32<X_DIM, K> &a, const MatrixF32<K, K> &s, MatrixF32<X_DIM, X_DIM> &out)
+{
+  // S 对称时 A·S·Aᵀ = A·(A·S)ᵀ：两次乘法的左因子都是 A
+  MatrixF32<K, X_DIM> sat; // (A·S)ᵀ = S·Aᵀ
+  for (uint32_t i = 0U; i < X_DIM; ++i)
+  {
+    for (uint32_t k = 0U; k < K; ++k)
+    {
+      const float a_ik = a[i][k];
+      if (a_ik == 0.0f)
+      {
+        continue;
+      }
+      for (uint32_t j = 0U; j < K; ++j)
+      {
+        sat[j][i] += a_ik * s[k][j];
+      }
+    }
+  }
+  for (uint32_t i = 0U; i < X_DIM; ++i)
+  {
+    for (uint32_t k = 0U; k < K; ++k)
+    {
+      const float a_ik = a[i][k];
+      if (a_ik == 0.0f)
+      {
+        continue;
+      }
+      for (uint32_t j = 0U; j < X_DIM; ++j)
+      {
+        out[i][j] += a_ik * sat[k][j];
+      }
+    }
+  }
+}
+
+template <uint32_t X_DIM, uint32_t U_DIM, uint32_t Z_DIM>
+void FilterEkf<X_DIM, U_DIM, Z_DIM>::symmetrize(MatrixF32<X_DIM, X_DIM> &p)
+{
+  for (uint32_t i = 0U; i < X_DIM; ++i)
+  {
+    for (uint32_t j = 0U; j < i; ++j)
+    {
+      p[i][j] = p[j][i] = 0.5f * (p[i][j] + p[j][i]);
+    }
+  }
+}
+
+template <uint32_t X_DIM, uint32_t U_DIM, uint32_t Z_DIM>
+template <uint32_t M>
+MatrixF32<X_DIM, X_DIM> FilterEkf<X_DIM, U_DIM, Z_DIM>::joseph(const MatrixF32<X_DIM, M> &pht, const MatrixF32<M, X_DIM> &h_x,
+                                                               const MatrixF32<X_DIM, M> &k, const MatrixF32<M, M> &r) const
+{
+  // p ← p − a·bᵀ，原地计算，不另开 X×X 的临时矩阵（任务栈）
+  auto sub_outer = [](MatrixF32<X_DIM, X_DIM> &p, const MatrixF32<X_DIM, M> &a, const MatrixF32<X_DIM, M> &b)
+  {
+    for (uint32_t i = 0U; i < X_DIM; ++i)
+    {
+      for (uint32_t j = 0U; j < X_DIM; ++j)
+      {
+        for (uint32_t m = 0U; m < M; ++m)
+        {
+          p[i][j] -= a[i][m] * b[j][m];
+        }
+      }
+    }
+  };
+  MatrixF32<X_DIM, X_DIM> p = _p;
+  sub_outer(p, k, pht);
+  sub_outer(p, p * h_x.transpose() - k * r, k);
+  symmetrize(p);
+  return p;
 }
 
 template <uint32_t X_DIM, uint32_t U_DIM, uint32_t Z_DIM>
