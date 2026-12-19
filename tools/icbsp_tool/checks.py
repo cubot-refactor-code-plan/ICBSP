@@ -180,7 +180,7 @@ class Checker:
                 self.add("spi_nvic", ip, s["nvic"], "", [(f"NVIC.{ip}_IRQn", _nvic_on(ioc, f"{ip}_IRQn"))])
 
     def check_exti(self, selected):
-        """带标签的 EXTI 引脚：检查所在 EXTI 组的中断是否打开"""
+        """带标签的 EXTI 引脚：检查对应的中断是否打开（引脚 0~4 各有自己的中断，5~9、10~15 各共用一个）"""
         ioc  = self.ioc
         pins = ioc.labeled_pins()
         for label in selected:
@@ -191,7 +191,7 @@ class Checker:
             if m is None:
                 continue
             n = int(m.group(1))
-            irq = "EXTI0_IRQn" if n < 5 else ("EXTI9_5_IRQn" if n < 10 else "EXTI15_10_IRQn")
+            irq = f"EXTI{n}_IRQn" if n < 5 else ("EXTI9_5_IRQn" if n < 10 else "EXTI15_10_IRQn")
             self.add("exti_nvic", label, ioc.nvic(irq)[0], f"{p['pin']} → {irq}",
                      [(f"NVIC.{irq}", _nvic_on(ioc, irq))])
 
