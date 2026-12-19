@@ -181,6 +181,8 @@ DeviceBmi088 imu(bmi088_acc_spi, bmi088_gyro_spi, {DeviceBmi088::AccRange::G24, 
 - `is_attitude_ready()`：姿态解算过至少一帧才为真；之前 `ImuData` 的四元数是单位四元数（不是全 0），姿态控制要先等它（评审 F1）
 - 运行中重新 `init()` 与内部刷新任务互斥（刷新锁），不会和正在解算的那一帧并发改 VQF / 芯片（评审 F8）
 - 调度器启动前的等待用 DWT 忙等，不依赖 HAL 时基中断的优先级（评审 A3）
+- 自动模式的刷新与姿态解算频率：有陀螺仪 INT3 中断时 = 陀螺仪 ODR（默认 1000 Hz）；没接中断时自动改为按 tick 轮询，
+  = min(ODR, `configTICK_RATE_HZ`)，姿态照常解算。`is_polling()` 看当前是哪种，`get_update_count()` 的增速就是实际频率
 - 自动模式只按陀螺仪节奏刷新，加速度计 INT1 只计数：不需要时宿主可以不转调、或者不开对应 EXTI
 - `attach_task(handle)` 可绑定任务句柄，让中断/错误能唤醒该任务
 

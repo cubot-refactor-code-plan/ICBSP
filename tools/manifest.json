@@ -151,7 +151,7 @@
         { "key": "acc_cs", "kind": "gpio_out", "title": "加速度计片选（带标签的 GPIO 输出）" },
         { "key": "gyro_cs", "kind": "gpio_out", "title": "陀螺仪片选" },
         { "key": "acc_int", "kind": "gpio_exti", "title": "加速度计 INT1（EXTI，可不接）", "optional": true },
-        { "key": "gyro_int", "kind": "gpio_exti", "title": "陀螺仪 INT3（EXTI，姿态解算需要）", "optional": true }
+        { "key": "gyro_int", "kind": "gpio_exti", "title": "陀螺仪 INT3（EXTI，可不接：没有时按 tick 轮询）", "optional": true }
       ],
       "switches": [],
       "params": [
