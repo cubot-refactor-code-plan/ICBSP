@@ -17,6 +17,10 @@ inline ICBSP_DMA_BUFFER(bsp_uart10) BspUartT<uart_mode::dma, 256, 256> bsp_uart1
 inline ICBSP_DMA_BUFFER(bsp_spi2) BspSpi bsp_spi2({.hspi = &hspi2, .use_dma = true, .dma_threshold = 16U});
 /// TIM12_CH2：PWM 通道
 inline BspPwm bsp_pwm_tim12_ch2({.htim = &htim12, .channel = TIM_CHANNEL_2, .timer_clk_hz = 275000000UL, .prescaler = 23U, .period = 1999U});
+/// GYRO_ACC_INT：GPIO 中断输入
+inline BspGpioExti bsp_exti_GYRO_ACC_INT({.port = GYRO_ACC_INT_GPIO_Port, .pin = GYRO_ACC_INT_Pin});
+/// GYRO_GYRO_INT：GPIO 中断输入
+inline BspGpioExti bsp_exti_GYRO_GYRO_INT({.port = GYRO_GYRO_INT_GPIO_Port, .pin = GYRO_GYRO_INT_Pin});
 
 /// 调试打印串口：USART1
 #define ICBSP_UART_PRINT_ENABLE 1

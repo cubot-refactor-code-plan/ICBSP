@@ -58,6 +58,7 @@ Status DeviceMotor::init()
   _speed_cm_s  = 0.0f;
   _output_pct  = 0.0f;
   _remaining_s = 0.0f;
+  _open_pct    = 0.0f;
   _mode        = Mode::STOP;
   _idle        = false;
   _speed_filt_valid = false; // 低通从下一拍重新起算
@@ -73,6 +74,13 @@ void DeviceMotor::set_speed(float cm_s)
 {
   _mode        = Mode::SPEED;
   _target_cm_s = cm_s;
+}
+
+/** @brief 开环：直接给带符号占空比 (%)，不走 PID（只用于排查驱动不对称） */
+void DeviceMotor::set_duty_open(float pct)
+{
+  _mode     = Mode::OPEN;
+  _open_pct = pct;
 }
 
 /** @brief 速度+时间模式：remaining 用秒记，按 update() 传入的 dt 递减（不依赖 tick 精度） */
@@ -140,6 +148,13 @@ bool DeviceMotor::update(float dt_s)
     return false;
   }
 
+  // 3.5 开环：直接输出指定占空比（不跑 PID），速度仍照常测量
+  if (_mode == Mode::OPEN)
+  {
+    _apply_output(_open_pct);
+    return false;
+  }
+
   // 4. 速度+时间模式：先扣时间，到点立刻停并报告「刚刚完成」
   if (_mode == Mode::SPEED_TIME)
   {
@@ -176,7 +191,7 @@ bool DeviceMotor::update(float dt_s)
   return false;
 }
 
-/** @brief JustFloat 组帧：按 fields 选择 1~3 个 PID 量，帧尾固定 00 00 80 7F */
+/** @brief JustFloat 组帧：按 fields 选择 1~4 路数据，帧尾固定 00 00 80 7F */
 size_t DeviceMotor::get_pid_frame(uint8_t *buf, uint8_t fields) const
 {
   fields &= PID_ALL;
@@ -184,14 +199,23 @@ size_t DeviceMotor::get_pid_frame(uint8_t *buf, uint8_t fields) const
     return 0U;
 
   const PID::Data d = _pid.get();
-  float values[3];
+  // 开环模式没有 PID 数据：目标/输出报当前开环占空比，反馈仍是实测速度
+  const float target   = (_mode == Mode::OPEN) ? _open_pct : d.target;
+  const float feedback = (_mode == Mode::OPEN) ? _speed_cm_s : d.feedback;
+  const float output   = (_mode == Mode::OPEN) ? _open_pct : d.output;
+  // 编码器原始计数：16 位定时器会在 ±32768 回绕（诊断用，不做多圈展开）
+  const float encoder  = (_config.encoder != nullptr) ? static_cast<float>(_config.encoder->read_raw()) : 0.0f;
+
+  float values[4];
   size_t n = 0U;
   if ((fields & PID_TARGET) != 0U)
-    values[n++] = d.target;
+    values[n++] = target;
   if ((fields & PID_FEEDBACK) != 0U)
-    values[n++] = d.feedback;
+    values[n++] = feedback;
   if ((fields & PID_OUTPUT) != 0U)
-    values[n++] = d.output;
+    values[n++] = output;
+  if ((fields & PID_ENCODER) != 0U)
+    values[n++] = encoder;
 
   memcpy(buf, values, n * sizeof(float));
   uint8_t *tail = buf + n * sizeof(float);

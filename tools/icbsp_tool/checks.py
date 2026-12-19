@@ -12,6 +12,8 @@
 from . import flash
 from .ioc import FDCAN_MSGRAM_WORDS, eval_int, fdcan_words
 
+import re
+
 NVIC_ON = "true:5:0:false:false:true:true:true:true:true"
 BMI088_SPI_MAX_HZ = 10_000_000  # BMI088 数据手册：SPI 最高 10 MHz  # CubeMX 打开一个外设中断时写的值（优先级 5）
 H7_TIM32 = {2, 5, 23, 24}
@@ -177,6 +179,22 @@ class Checker:
             if selected[ip].get("use_dma", s["dma_rx"] and s["dma_tx"]):
                 self.add("spi_nvic", ip, s["nvic"], "", [(f"NVIC.{ip}_IRQn", _nvic_on(ioc, f"{ip}_IRQn"))])
 
+    def check_exti(self, selected):
+        """带标签的 EXTI 引脚：检查所在 EXTI 组的中断是否打开"""
+        ioc  = self.ioc
+        pins = ioc.labeled_pins()
+        for label in selected:
+            p = pins.get(label)
+            if p is None:
+                continue
+            m = re.match(r"GP(?:IO_EXTI|XTI)(\d+)", p["signal"])
+            if m is None:
+                continue
+            n = int(m.group(1))
+            irq = "EXTI0_IRQn" if n < 5 else ("EXTI9_5_IRQn" if n < 10 else "EXTI15_10_IRQn")
+            self.add("exti_nvic", label, ioc.nvic(irq)[0], f"{p['pin']} → {irq}",
+                     [(f"NVIC.{irq}", _nvic_on(ioc, irq))])
+
     def check_encoder(self, selected):
         ioc = self.ioc
         wide = H7_TIM32 if ioc.series == "h7" else F4_TIM32
@@ -280,5 +298,6 @@ def run(ioc, manifest, selection, external_flash=None, devices=None):
     c.check_can(selection.get("can", {}))
     c.check_uart(selection.get("uart", {}))
     c.check_spi(selection.get("spi", {}))
+    c.check_exti(selection.get("gpio_exti", {}))
     c.check_encoder(selection.get("encoder", {}))
     return c.results

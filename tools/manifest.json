@@ -103,6 +103,22 @@
       },
       "init": ["ICBSP_CHECK({instance}.init() == Status::OK);"],
       "rules": ["encoder_period"]
+    },
+    "gpio_exti": {
+      "title": "GPIO 中断输入",
+      "ioc_ip": { "h7": "{label}", "f4": "{label}" },
+      "instance": "bsp_exti_{label}",
+      "handle": { "h7": "{label}_Pin", "f4": "{label}_Pin" },
+      "include": "bsp/bsp_gpio_exti.hpp",
+      "cubemx_header": { "h7": "main.h", "f4": "main.h" },
+      "list_macro": "ICBSP_EXTI_INSTANCES",
+      "params": [],
+      "declare": {
+        "h7": "inline BspGpioExti {instance}({{.port = {label}_GPIO_Port, .pin = {label}_Pin}});",
+        "f4": "inline BspGpioExti {instance}({{.port = {label}_GPIO_Port, .pin = {label}_Pin}});"
+      },
+      "init": ["ICBSP_CHECK({instance}.init() == Status::OK);"],
+      "rules": ["exti_nvic"]
     }
   },
 
@@ -170,10 +186,29 @@
         "ICBSP_CHECK({name}.init() == Status::OK);"
       ],
       "exti": [
-        { "pin": "acc_int", "call": "{name}.on_acc_drdy_isr(&woken);" },
-        { "pin": "gyro_int", "call": "{name}.on_gyro_drdy_isr(&woken);" }
+        { "pin": "acc_int_label", "handler": "{name}_acc_int_isr", "call": "ctx->on_acc_drdy_isr(woken);" },
+        { "pin": "gyro_int_label", "handler": "{name}_gyro_int_isr", "call": "ctx->on_gyro_drdy_isr(woken);" }
       ],
       "notes": ["不要启动板载加热电阻的定时器（DM-MC02 的 PB1 / TIM3_CH4）"]
+    },
+    "key": {
+      "title": "按键（EXTI，短按 / 长按）",
+      "status": "compile_only",
+      "status_note": "按毫秒实现的状态机，未上板",
+      "include": "device/input/device_key.hpp",
+      "needs": [{ "key": "exti", "kind": "gpio_exti", "title": "按键 EXTI 引脚" }],
+      "switches": [],
+      "params": [
+        { "key": "active_low", "title": "低电平按下", "type": "bool", "default": true },
+        { "key": "debounce_ms", "title": "消抖时间（ms）", "type": "int", "min": 1, "max": 200, "default": 15 },
+        { "key": "long_press_ms", "title": "长按阈值（ms）", "type": "int", "min": 100, "max": 10000, "default": 1000 }
+      ],
+      "define": [
+        "DeviceKeyT<decltype({exti})> {name}({exti}, {{.active_low = {active_low}, .debounce_ms = {debounce_ms}U, .long_press_ms = {long_press_ms}U}});"
+      ],
+      "extern": ["extern DeviceKeyT<decltype({exti})> {name};"],
+      "init": ["ICBSP_CHECK({name}.init() == Status::OK);"],
+      "notes": ["调用方每 10~20 ms 调一次 {name}.update()，返回值就是 PRESS / SHORT / LONG"]
     },
     "wt102": {
       "title": "WT102 单轴陀螺仪（Z 轴角速度 / 航向角）",
@@ -325,6 +360,7 @@
     "spi_bmi088_speed":{ "level": "error", "title": "BMI088 的 SPI 时钟 ≤ 10 MHz", "fix": "SPIx → Prescaler (for Baud Rate) 调大，使 SCK ≤ 10 MHz（BMI088 数据手册上限）", "auto_fix": true },
     "spi_keep_io":     { "level": "error", "title": "SPI Master Keep IO State = Enable（H7）", "fix": "SPIx → Advanced Parameters → Master Keep IO State = Enabled", "auto_fix": true },
     "spi_nvic":        { "level": "warn", "title": "SPI 用 DMA 时开 SPI 全局中断", "fix": "NVIC → SPIx global interrupt 勾上", "auto_fix": true },
+    "exti_nvic":       { "level": "error", "title": "EXTI 中断打开", "fix": "NVIC → EXTIx interrupt 勾上（引脚 0~4 在 EXTI0、5~9 在 EXTI9_5、10~15 在 EXTI15_10）", "auto_fix": true },
     "encoder_period":  { "level": "error", "title": "编码器定时器的 Period 是计数器最大值", "fix": "TIMx → Counter Period = 0xFFFF（32 位定时器 0xFFFFFFFF）", "auto_fix": true },
     "qspi_params":     { "level": "warn", "title": "QUADSPI 参数与外置 Flash 芯片一致", "fix": "QUADSPI → Flash Size、Clock Prescaler、Sample Shifting = Half Cycle、Chip Select High Time，QSPI 引脚速度 Very High（只影响应用自己用 QSPI；bootloader 不读这些）", "auto_fix": true }
   }

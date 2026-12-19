@@ -25,6 +25,16 @@
       },
       "TIM12_CH2": {
         "enabled": true
+      },
+      "GYRO_ACC_INT": {
+        "kind": "gpio_exti",
+        "enabled": true,
+        "params": {}
+      },
+      "GYRO_GYRO_INT": {
+        "kind": "gpio_exti",
+        "enabled": true,
+        "params": {}
       }
     },
     "devices": [

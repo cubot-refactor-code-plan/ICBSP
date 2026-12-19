@@ -8,6 +8,7 @@
 #include "bsp/bsp_can.hpp"
 #include "bsp/bsp_dma_buffer.hpp"
 #include "bsp/bsp_dwt.hpp"
+#include "bsp/bsp_gpio_exti.hpp"
 #include "bsp/bsp_pwm.hpp"
 #include "bsp/bsp_spi.hpp"
 #include "bsp/bsp_uart.hpp"

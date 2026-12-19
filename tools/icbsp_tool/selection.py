@@ -42,7 +42,7 @@ def candidates(ioc, manifest):
 
     def mk(kind, ip, n, extra, defaults_from, label=None, ch=None, ukind=None):
         p = per[kind]
-        fmt = {"n": n, "ch": ch, "kind": ukind or ""}
+        fmt = {"n": n, "ch": ch, "kind": ukind or "", "label": label or ip}
         ok, why = use.get(ip, (True, ""))
         params = {}
         for prm in p["params"]:
@@ -81,6 +81,9 @@ def candidates(ioc, manifest):
         mk("pwm", f"TIM{n}_CH{ch}", n, {"clock_known": known}, {"ioc_timer_clock": clk, "ioc_prescaler": psc, "ioc_period": arr}, ch=ch)
     for n in ioc.encoder_timers():
         mk("encoder", f"TIM{n}", n, {}, {})
+    # 带标签的 EXTI 引脚：名字就是 CubeMX 里的 GPIO_Label（如 KEY）
+    for label in ioc.gpio_exti():
+        mk("gpio_exti", label, 0, {}, {}, label=label)
     return out
 
 
@@ -318,7 +321,12 @@ def check_need(ioc, sel, need, v):
     if kind == "gpio_out":
         return [] if v in ioc.gpio_outputs() else [f"{v} 不是带标签的 GPIO 输出（CubeMX 里给引脚配 GPIO_Output 并起标签）"]
     if kind == "gpio_exti":
-        return [] if v in ioc.gpio_exti() else [f"{v} 不是带标签的 EXTI 引脚"]
+        if v not in ioc.gpio_exti():
+            return [f"{v} 不是带标签的 EXTI 引脚"]
+        p = sel["peripherals"].get(v)
+        if p is None or p["kind"] != "gpio_exti" or not p["enabled"]:
+            return [f"{v} 还没在外设列表里选成 EXTI 实例"]
+        return []
     p = sel["peripherals"].get(v)
     if p is None or p["kind"] != kind:
         return [f"{v} 不是 {kind} 外设"]
@@ -345,7 +353,7 @@ def device_catalog(ioc, manifest, sel):
             if kind == "gpio_out":
                 opts = ioc.gpio_outputs()
             elif kind == "gpio_exti":
-                opts = ioc.gpio_exti()
+                opts = enabled.get("gpio_exti", [])
             else:
                 opts = enabled.get(kind, [])
             item["needs"].append({**need, "options": opts})

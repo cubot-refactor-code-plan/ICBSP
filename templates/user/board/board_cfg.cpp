@@ -36,6 +36,12 @@
 /* ==================== 设备实例（构造不是 constexpr，定义在这里，board_cfg.hpp 里 extern） ==================== */
 // <ICBSP-GEN devices>
 // </ICBSP-GEN devices da39a3ee>
+/* ==================== */
+
+/* ==================== 设备 EXTI 处理函数（生成的设备用到 EXTI 时在这里生成；库的 HAL_GPIO_EXTI_Callback 按引脚交给 BspGpioExti） ==================== */
+// <ICBSP-GEN callbacks>
+// </ICBSP-GEN callbacks da39a3ee>
+/* ==================== */
 
 void board_init(void)
 {
@@ -62,9 +68,3 @@ void board_init(void)
   //    CAN 设备 init() 返回 FULL 通常意味着节点名额不够：
   //    去 hardware_config.h 加大 ICBSP_CAN_RX_NODE_MAX / ICBSP_CAN_TX_NODE_MAX。
 }
-
-/* ==================== */
-/* ==================== 中断转调（生成的设备用到 EXTI 时在这里生成 HAL_GPIO_EXTI_Callback；宿主别处就不要再定义它） ==================== */
-// <ICBSP-GEN callbacks>
-// </ICBSP-GEN callbacks da39a3ee>
-/* ==================== */
