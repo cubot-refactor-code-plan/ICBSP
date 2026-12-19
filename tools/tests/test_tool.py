@@ -99,6 +99,20 @@ class ChecksTest(unittest.TestCase):
         self.assertEqual([(r["id"], r["target"]) for r in again if not r["ok"]], [])
         self.assertEqual([c["msgram_offset"] for c in i.can_instances()], [0, 129, 258])
 
+    def test_exti_irq(self):
+        """引脚 0~4 各用自己的中断，5~9、10~15 各共用一个"""
+        want = {0: "EXTI0", 1: "EXTI1", 4: "EXTI4", 5: "EXTI9_5", 9: "EXTI9_5", 10: "EXTI15_10", 15: "EXTI15_10"}
+        for n, irq in want.items():
+            i = load("mc02_h723.ioc")
+            i.set(f"PA{n}.GPIO_Label", "KEY_TEST")
+            i.set(f"PA{n}.Signal", f"GPXTI{n}")
+            i.set(f"NVIC.{irq}_IRQn", "false:0:0:false:false:true:true:true:true:true")
+            c = checks.Checker(i, self.m)
+            c.check_exti({"KEY_TEST": {}})
+            (r,) = c.results
+            self.assertFalse(r["ok"], n)
+            self.assertEqual([x["key"] for x in r["changes"]], [f"NVIC.{irq}_IRQn"], n)
+
     def test_usable(self):
         u = checks.usable(load("mc02_h723.ioc"))
         self.assertFalse(u["SPI1"][0])  # 只发送
