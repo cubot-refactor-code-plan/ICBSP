@@ -12,8 +12,8 @@
 #include "service/system/state_tree.hpp" // bus_state()：默认树的总线节点
 #include "service/system/config_check.hpp" // 宿主配置（经检查）
 
-#include "algorithm/quaternion.hpp"
-#include "algorithm/vqf.hpp"
+#include "algorithm/math/quaternion.hpp"
+#include "algorithm/observer/vqf.hpp"
 
 
 /* ==================== 寄存器表（BMI088 数据手册 BST-BMI088-DS001） ==================== */
@@ -59,6 +59,9 @@ constexpr double GYRO_ODR_HZ[] = {2000.0, 2000.0, 1000.0, 400.0, 200.0, 100.0, 2
 
 /** @brief 一次刷新最多补积分的陀螺仪样本数：限住内部任务单次耗时，任务被长时间饿住后不一口气补几百次 */
 constexpr uint32_t ATTITUDE_MAX_GYRO_STEPS = 10U;
+
+/** @brief 等数据就绪中断的最短超时（ms），实际取它与 3 个 ODR 周期中较长的：超过就认为没有中断，转为按 tick 轮询 */
+constexpr uint32_t DRDY_TIMEOUT_MS = 10U;
 
 constexpr double RAD_TO_DEG = 180.0 / ICBSP_PI;
 } // namespace
@@ -432,12 +435,13 @@ void DeviceBmi088::solve_attitude(ImuData &data, uint32_t gyro_steps)
   const vqf_real_t gyr[3] = {static_cast<vqf_real_t>(data.gyro.x), static_cast<vqf_real_t>(data.gyro.y), static_cast<vqf_real_t>(data.gyro.z)};
   const vqf_real_t acc[3] = {static_cast<vqf_real_t>(data.acc.x), static_cast<vqf_real_t>(data.acc.y), static_cast<vqf_real_t>(data.acc.z)};
 
-  // 漏掉的样本没有读数，按本帧角速度补积分（VQF 每次 updateGyr() 固定积分一个 ODR 周期）
+  // 没读到的样本按本帧补积分（VQF 每次 updateGyr() / updateAcc() 固定推进一个 ODR 周期）。
+  // 加速度也要推进同样的步数：轮询 2000 Hz ODR 时每帧固定 2 步，只更新一次会让 tauAcc 等时间常数变成 2 倍
   for (uint32_t i = 0U; i < gyro_steps; ++i)
   {
     _vqf->updateGyr(gyr);
+    _vqf->updateAcc(acc);
   }
-  _vqf->updateAcc(acc);
 
   vqf_real_t q[4] = {};
   _vqf->getQuat6D(q);
@@ -468,29 +472,57 @@ void DeviceBmi088::run()
 {
   sys_state.wait_running(); // 初始化期有失败时这里让任务自行退出
 
+  const uint32_t odr_hz = static_cast<uint32_t>(GYRO_ODR_HZ[static_cast<uint8_t>(_cfg.gyro_odr)]);
+  // 轮询周期：陀螺仪一个 ODR 周期，最短 1 个 tick
+  const TickType_t poll_ticks = (odr_hz < configTICK_RATE_HZ) ? static_cast<TickType_t>(configTICK_RATE_HZ / odr_hz) : 1U;
+  // 中断超时：要明显长于 ODR 周期，否则低 ODR 时会在两次中断之间误判成没有中断
+  const TickType_t drdy_min     = pdMS_TO_TICKS(DRDY_TIMEOUT_MS);
+  const TickType_t drdy_timeout = (3U * poll_ticks > drdy_min) ? (3U * poll_ticks) : drdy_min;
+
   // 丢掉等运行位期间攒下的数据就绪计数，否则第一帧会被当成漏了几百帧
   (void)ulTaskNotifyTake(pdTRUE, 0U);
 
+  _polling              = !_cfg.drdy_int; // 芯片不出中断就直接轮询；否则先等中断，等不到再转
+  TickType_t last_tick  = xTaskGetTickCount();
+  uint32_t   step_phase = 0U; // 按时间算步数时的余数，单位 1 / configTICK_RATE_HZ 步
+
   for (;;)
   {
-    // 陀螺仪数据就绪中断唤醒，返回值 = 上次以来的数据就绪次数；没有中断（没开 drdy_int、宿主没转调 EXTI）时最多等 10 ms 也刷新一次
-    const uint32_t drdy = ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(10U));
+    // 中断方式：数据就绪唤醒，返回值 = 上次以来的数据就绪次数。
+    // 轮询方式：等待恰好在 poll_ticks 个 tick 后超时；同样等在通知上，来了中断能立刻切回中断方式
+    const uint32_t drdy = ulTaskNotifyTake(pdTRUE, _polling ? poll_ticks : drdy_timeout);
     (void)xSemaphoreTake(_run_lock, portMAX_DELAY); // 与 init() 互斥（F8）
+
+    const TickType_t now     = xTaskGetTickCount();
+    const TickType_t elapsed = now - last_tick;
+    last_tick                = now;
     if (!_init)
     {
       (void)xSemaphoreGive(_run_lock);
       continue; // init() 失败过，等下一次成功的 init()
     }
 
-    // 姿态按陀螺仪样本周期积分：只在数据就绪唤醒时解算；超时唤醒不知道过了几个样本，只刷新读数
-    uint32_t steps = 0U;
-    if (_vqf != nullptr && drdy > 0U)
+    // 这一帧要推进几个 ODR 周期。一直有中断时就是数据就绪次数；
+    // 轮询、以及两种方式切换的那一帧按经过的 tick 数折算（余数留到下一帧）：积分的总时长跟着 MCU 时钟走，
+    // 与芯片 ODR 不同步造成的偶尔重复 / 漏读一个样本不会累积成时间误差
+    uint32_t steps   = drdy;
+    uint32_t skipped = (drdy > 1U) ? (drdy - 1U) : 0U;
+    if (_polling || drdy == 0U)
     {
-      steps = drdy;
-      if (steps > 1U)
-      {
-        _attitude_skip_cnt = _attitude_skip_cnt + (steps - 1U);
-      }
+      const uint32_t phase = step_phase + static_cast<uint32_t>(elapsed) * odr_hz;
+      steps                = phase / configTICK_RATE_HZ;
+      step_phase           = phase % configTICK_RATE_HZ;
+      skipped              = (elapsed > poll_ticks) ? static_cast<uint32_t>(elapsed / poll_ticks) - 1U : 0U;
+    }
+    _polling = (drdy == 0U);
+
+    if (_vqf == nullptr)
+    {
+      steps = 0U;
+    }
+    else
+    {
+      _attitude_skip_cnt = _attitude_skip_cnt + skipped;
       if (steps > ATTITUDE_MAX_GYRO_STEPS)
       {
         steps = ATTITUDE_MAX_GYRO_STEPS;

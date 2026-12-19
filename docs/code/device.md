@@ -21,6 +21,7 @@
 | `sensor/device_bmi088.hpp/.cpp` | BMI088 IMU + VQF 姿态 | `BspSpiDevice`、`VQF` | `DeviceBmi088`、`Bmi088RawData` |
 | `sensor/device_wt102.hpp` | WT102 单轴陀螺仪（Z 轴加速度 / 角速度 / 航向角） | `BspUartT` | `DeviceWt102T<Uart>` |
 | `remote/device_r9ds.hpp` | R9DS 遥控接收机（SBUS） | `BspUartT` | `DeviceR9dsT<Uart>` |
+| `remote/device_et08.hpp` | 天地飞 ET08 遥控器（RF206S 接收机 W.BUS 口，兼容 SBUS） | `BspUartT` | `DeviceEt08T<Uart>` |
 | `input/device_key.hpp` | 按键：轮询 GPIO / EXTI，毫秒制消抖与长短按 | `BspGpio` 或 `BspGpioExti` | `DeviceKeyT<Input>` |
 | `actuator/device_servo.hpp/.cpp` | 舵机（脉宽控制） | `BspPwm` | `DeviceServo` |
 | `actuator/device_buzzer.hpp/.cpp` | 无源蜂鸣器 | `BspPwm` | `DeviceBuzzer` |
@@ -182,6 +183,8 @@ DeviceBmi088 imu(bmi088_acc_spi, bmi088_gyro_spi, {DeviceBmi088::AccRange::G24, 
 - `is_attitude_ready()`：姿态解算过至少一帧才为真；之前 `ImuData` 的四元数是单位四元数（不是全 0），姿态控制要先等它（评审 F1）
 - 运行中重新 `init()` 与内部刷新任务互斥（刷新锁），不会和正在解算的那一帧并发改 VQF / 芯片（评审 F8）
 - 调度器启动前的等待用 DWT 忙等，不依赖 HAL 时基中断的优先级（评审 A3）
+- 自动模式的刷新与姿态解算频率：有陀螺仪 INT3 中断时 = 陀螺仪 ODR（默认 1000 Hz）；没接中断时自动改为按 tick 轮询，
+  = min(ODR, `configTICK_RATE_HZ`)，姿态照常解算。`is_polling()` 看当前是哪种，`get_update_count()` 的增速就是实际频率
 - 自动模式只按陀螺仪节奏刷新，加速度计 INT1 只计数：不需要时宿主可以不转调、或者不开对应 EXTI
 - `attach_task(handle)` 可绑定任务句柄，让中断/错误能唤醒该任务
 
@@ -212,6 +215,19 @@ inline DeviceR9dsT<decltype(bsp_uart3)> rc(bsp_uart3);
 - `update(timeout_ms)` 把串口里攒的字节解成通道值，要在某个任务里周期调用（本类不建任务）；控制逻辑读 `get_rc()`（摇杆 / 旋钮 −100 ~ +100，开关给挡位）
 - `is_online()` 同时看三条：帧超时、失控保护位、连续丢帧，失控保护时怎么处置由上层决定；单看 `is_frame_lost()` / `is_failsafe()` 也可以
 - `update()` 在别的任务里跑时用 `snapshot(Rc &, uint16_t *raw)` 读（评审 F5）；诊断计数 `byte_cnt` / `frame_cnt` 是 `uint32_t`（N34）
+
+### DeviceEt08T&lt;Uart&gt;
+
+```cpp
+inline DeviceEt08T<decltype(bsp_uart3)> rc(bsp_uart3);
+```
+
+接口与 `DeviceR9dsT` 完全相同（`init()` / `update()` / `is_online()` / `get_rc()` / `get_raw_channels()` / `snapshot()` / `get_diag()` / `get_state()`），区别只在数值和通道：
+
+- 接收机 RF206S 的**最后一个端口**要切到 W.BUS 模式（发射机【通信设置】→【PPM/W.BUS】，接收机 LED 绿色常亮）；串口 100000 bit/s、8E1 或 8E2 都放行（旧工程用 8E1），反相要求同 R9DS
+- 原始值：一端满 353、中位 1024、另一端满 1694；`get_rc()` 的连续通道 `ch1` ~ `ch4` 按 `(raw − 1024) × 100 / 671` 换算（与旧工程 `ch − 1024` 同号），中位 ±30 内为 0
+- 通道分配沿用旧工程（Sentry2026）的发射机设置：CH1 ~ CH4 摇杆、CH5 = SD（两挡，旧工程没用；说明书固定翼默认设置里 CH5 = 起落架 = SD）、CH6 = SA（两挡）、CH7 = SB（三挡）、CH8 = SC（三挡）；挡位 `UP` = 353 一端，对应旧工程的 `s = 1`（`MID` ↔ 3、`DOWN` ↔ 2），SA 的 `UP` = 旧工程 `sA = 1`（解锁）
+- **只编译验证**：RF206S 是否置 flags 的失控 / 丢帧位没实测；不置的话 `is_online()` 只剩帧超时一条，遥控器关机仍判在线，需要在发射机【失控保护】给某通道设 F/S 预设值、由上层判（旧工程判 SA 解锁）
 
 ---
 
@@ -309,6 +325,7 @@ if (oled.is_ready()) {
 | `DmMotor` | CAN 总线节点 | 初始化失败；掉线 → `TIMEOUT`；反馈进入故障态 → `IO_ERROR` |
 | `DeviceEmmv5GroupT` | 串口总线节点 | 初始化失败；任一台电机掉线 → `TIMEOUT` |
 | `DeviceR9dsT` | 串口总线节点 | 初始化失败；掉线 → `TIMEOUT`（判据在设备层：帧超时 + 失联位 + 连续丢帧，见下方约定） |
+| `DeviceEt08T` | 串口总线节点 | 同 `DeviceR9dsT` |
 | `DeviceWt102T` | 串口总线节点 | 初始化失败；掉线 → `TIMEOUT`（判据 = `Online` 节点） |
 | `DeviceBmi088` | SPI 总线节点 | 初始化失败；读帧失败 → 读帧返回的错误码 |
 
@@ -321,7 +338,7 @@ if (oled.is_ready()) {
 | 判据来源 | 用在哪 | 为什么 |
 | --- | --- | --- |
 | **只用 `Online` 节点**（默认） | `DeviceWt102T`、`DjiMotor`、`DmMotor`、`DeviceEmmv5GroupT` | 链路一断就不再发字节，“静默超时”就是全部信息 |
-| **`Online` + 协议语义位**（例外） | `DeviceR9dsT` | 遥控器关机后**接收机仍持续发帧**，只把 flags 的失联 / 丢帧位置 1；只看静默永远判不出离线 |
+| **`Online` + 协议语义位**（例外） | `DeviceR9dsT`、`DeviceEt08T` | 遥控器关机后**接收机仍持续发帧**，只把 flags 的失联 / 丢帧位置 1；只看静默永远判不出离线 |
 
 两条推论：
 

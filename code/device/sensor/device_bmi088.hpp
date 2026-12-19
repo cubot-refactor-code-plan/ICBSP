@@ -10,9 +10,9 @@
  * @details BMI088 是两颗独立的芯片：加速度计与陀螺仪各有片选、各有寄存器表，挂在同一条 SPI 总线上。
  *          本类绑定两个 BspSpiDevice（不拥有），负责上电配置、读数换算、姿态解算与数据就绪中断计数。
  *          与 DjiMotor 一样，读数存在对象内部并由库自动刷新：Config::auto_update = true（默认）时，init() 建一个内部任务，
- *          每次陀螺仪数据就绪就刷新一帧；用户直接读 snapshot() / get_data()（IMU 通用数据 ImuData，imu_definition.hpp）、
+ *          每次陀螺仪数据就绪就刷新一帧（没接数据就绪中断时自动改为按 tick 轮询，见下面“刷新节奏”）；用户直接读 snapshot() / get_data()（IMU 通用数据 ImuData，imu_definition.hpp；两者都是同一帧的拷贝）、
  *          get_raw_data()（寄存器原始值）、get_temperature()（芯片温度）。
- *          Config::attitude = true（默认）时，内部任务每帧再用 VQF（algorithm/vqf.hpp，六轴：陀螺仪 + 加速度计，带陀螺仪零偏估计）
+ *          Config::attitude = true（默认）时，内部任务每帧再用 VQF（algorithm/observer/vqf.hpp，六轴：陀螺仪 + 加速度计，带陀螺仪零偏估计）
  *          解算姿态，和 gyro / acc 一起写进 ImuData 的 quaternion / euler_angle / euler_radian。
  *          安装方向旋转、温控不在这里（属于上层）。
  *
@@ -28,8 +28,8 @@
  *   // 3) 初始化阶段，SPI 总线与两个片选设备之后（自动刷新任务在这里创建，调度器启动、system_start() 之后开始刷新）
  *   ICBSP_CHECK(imu_bmi088.init() == Status::OK);
  *
- *   // 4) 数据就绪中断：库不占用 HAL_GPIO_EXTI_Callback（宿主的按键等也用 EXTI），由宿主转调。
- *   //    没转调时自动刷新任务退化为每 10 ms 刷新一次（默认陀螺仪 1000 Hz，即每 1 ms 刷新一帧）
+ *   // 4) 数据就绪中断（可选）：库不占用 HAL_GPIO_EXTI_Callback（宿主的按键等也用 EXTI），由宿主转调。
+ *   //    没接 / 没转调时自动刷新任务按 tick 轮询（默认配置同样是 1000 Hz，姿态照常解算）
  *   extern "C" void HAL_GPIO_EXTI_Callback(uint16_t pin)
  *   {
  *     BaseType_t woken = pdFALSE;
@@ -49,6 +49,11 @@
  *
  * @note 手动刷新：Config::auto_update = false 时不建任务，attach_task() 的任务在数据就绪中断里收到 ACC_DRDY_BIT / GYRO_DRDY_BIT，
  *       由调用方自己 update()。临时对象（测试里切量程等）必须用手动模式。手动模式不解算姿态（update() 只刷新读数）。
+ * @note 刷新节奏（自动模式，读数与姿态同一节奏）：
+ *       - 有陀螺仪数据就绪中断：每个样本一帧，频率 = 陀螺仪 ODR。
+ *       - 没有中断（drdy_int = false、INT3 没接、宿主没转调 EXTI，或运行中断了）：等 10 ms（低 ODR 时 3 个 ODR 周期）没等到就转为轮询，
+ *         频率 = min(陀螺仪 ODR, configTICK_RATE_HZ)，即默认 1000 Hz；中断一来自动切回。当前方式看 is_polling()。
+ *       - 轮询与芯片采样不同步：读数最多旧一个 ODR 周期，偶尔重复或漏掉一个样本；ODR 2000 Hz 时每 tick 只能读到两个样本里的一个。
  * @note 自动刷新的负载：每次 update() 约 75 µs（-O2）~ 140 µs（-O0）；默认陀螺仪 1000 Hz（HZ1000_BW116）时约占 CPU 7.5%~14%，
  *       改成 2000 Hz（HZ2000_BW230 / HZ2000_BW532）翻倍，嫌高可以再调低。任务优先级 / 栈深见 ICBSP_BMI088_TASK_PRIORITY / ICBSP_BMI088_TASK_STACK。
  *       姿态解算另加每帧一次 VQF 双精度更新（H7 有双精度 FPU）。
@@ -57,9 +62,9 @@
  * @note 姿态（Config::attitude）：
  *       - 坐标系：VQF 的六轴姿态，参考系 z 轴竖直向上、航向（yaw 零点）为上电时任意值；没有磁力计，yaw 会随零偏估计残差慢慢漂。
  *         quaternion 为“芯片本体 → 参考系”的旋转（w / x / y / z），欧拉角按 Z-Y-X（yaw → pitch → roll）分解，与 gyro.z / y / x 同轴。
- *         注意 pitch 是绕芯片 Y 轴的右手转角：芯片 X 轴朝上抬时为负。pitch = ±90° 处 yaw / roll 万向节锁，控制请用四元数（algorithm/quaternion.hpp）。
- *       - 节奏：VQF 按陀螺仪 ODR 的周期积分，所以只在陀螺仪数据就绪中断唤醒的那一帧解算；没有中断（没开 drdy_int、宿主没转调 EXTI）
- *         时内部任务每 10 ms 超时刷新一次读数，但姿态不更新。两次刷新之间漏掉的数据就绪按最新一帧补积分，漏帧数见 get_attitude_skip_count()。
+ *         注意 pitch 是绕芯片 Y 轴的右手转角：芯片 X 轴朝上抬时为负。pitch = ±90° 处 yaw / roll 万向节锁，控制请用四元数（algorithm/math/quaternion.hpp）。
+ *       - 节奏：VQF 每步固定积分一个陀螺仪 ODR 周期。有中断时步数 = 数据就绪次数；轮询时步数按经过的 tick 数折算，积分总时长跟 MCU 时钟一致。
+ *         两次刷新之间漏掉的样本按最新一帧补积分，漏帧数见 get_attitude_skip_count()。
  *       - 收敛：上电后倾角约在 tauAcc（3 s）量级内收敛；陀螺仪零偏在静止约 1.5 s 后开始快速估计，静止上电最稳。
  *       - get_data().gyro 仍是未去零偏的原始换算值；姿态内部用的是去零偏后的角速度。
  *
@@ -87,7 +92,7 @@
 #include "service/definition/imu_definition.hpp" // IMU 通用数据
 #include "service/system/status.hpp"         // 统一状态码、EventState
 
-class VQF; // algorithm/vqf.hpp：姿态解算，只在 .cpp 里用
+class VQF; // algorithm/observer/vqf.hpp：姿态解算，只在 .cpp 里用
 
 
 /**
@@ -161,8 +166,8 @@ public:
     AccOdr    acc_odr     = AccOdr::HZ1600;       ///< 加速度计输出数据率
     GyroOdr   gyro_odr    = GyroOdr::HZ1000_BW116;///< 陀螺仪输出数据率 / 带宽
     bool      drdy_int    = true;                 ///< true = 加速度计 INT1、陀螺仪 INT3 输出数据就绪（推挽、高有效、对应 EXTI 上升沿）
-    bool      auto_update = true;                 ///< true = init() 建内部任务，每次陀螺仪数据就绪自动 update()（没有中断时每 10 ms 一次）；false = 调用方自己 update()
-    bool      attitude    = true;                 ///< true = 内部任务每帧用 VQF 解算姿态，写 ImuData 的四元数 / 欧拉角；只在 auto_update 下生效，且要有陀螺仪数据就绪中断
+    bool      auto_update = true;                 ///< true = init() 建内部任务，每次陀螺仪数据就绪自动 update()（没有中断时按 tick 轮询）；false = 调用方自己 update()
+    bool      attitude    = true;                 ///< true = 内部任务每帧用 VQF 解算姿态，写 ImuData 的四元数 / 欧拉角；只在 auto_update 下生效
   };
 
   static constexpr uint32_t ACC_DRDY_BIT  = 1UL << 0; ///< 手动模式下 attach_task() 的任务通知位：加速度计数据就绪
@@ -220,23 +225,28 @@ public:
   void snapshot(ImuData &data, Bmi088RawData *raw = nullptr) const;
 
   /**
-   * @brief 获取只读 IMU 通用数据
-   * @return 内部 ImuData 的常量引用。
-   * @warning 返回实时引用而非快照：自动刷新时多个字段可能来自相邻两帧；需要同一帧的数据用 snapshot()。
+   * @brief 获取 IMU 通用数据（同一帧的拷贝，同 snapshot()）
+   * @return ImuData 的值拷贝，在临界区内取得，各字段来自同一帧。
+   * @note 原来返回内部数据的实时引用，自动刷新时多个字段可能来自相邻两帧（调用方容易漏掉 @warning），现在改为值拷贝。
+   *       拷贝一百多字节、在临界区内完成；高频读取多个字段时仍建议先 snapshot() 到局部变量再用。
    */
-  const ImuData &get_data() const
+  ImuData get_data() const
   {
-    return _data;
+    ImuData data;
+    snapshot(data);
+    return data;
   }
 
   /**
-   * @brief 获取 BMI088 寄存器原始值
-   * @return 内部 Bmi088RawData 的常量引用。
-   * @warning 同 get_data()。
+   * @brief 获取 BMI088 寄存器原始值（同一帧的拷贝，同 snapshot() 的 raw）
+   * @return Bmi088RawData 的值拷贝，在临界区内取得。
    */
-  const Bmi088RawData &get_raw_data() const
+  Bmi088RawData get_raw_data() const
   {
-    return _raw_data;
+    ImuData       data;
+    Bmi088RawData raw;
+    snapshot(data, &raw);
+    return raw;
   }
 
   /** @brief 芯片温度，单位：°C（芯片约每 1.28 s 更新一次；update() 成功过之前为 0） */
@@ -260,7 +270,7 @@ public:
     return _gyro_sat_cnt;
   }
 
-  /** @brief update() 成功次数（自动 + 手动，只增不减）；自动模式下约等于陀螺仪数据就绪次数 */
+  /** @brief update() 成功次数（自动 + 手动，只增不减）；自动模式下的增速就是刷新 / 姿态解算频率（默认约 1000 次/秒） */
   uint32_t get_update_count() const
   {
     return _update_cnt;
@@ -300,8 +310,9 @@ public:
   }
 
   /**
-   * @brief 姿态漏帧数：自动刷新时两次刷新之间陀螺仪数据就绪多于 1 次的累计多出次数（只增不减）
-   * @note 漏掉的样本按最新一帧补积分，偶尔几次无妨；持续增加说明内部任务跟不上 ODR（优先级太低或 ODR 太高）。
+   * @brief 姿态漏帧数（只增不减）：有中断时 = 两次刷新之间多出来的数据就绪次数；轮询时 = 错过的轮询周期数
+   * @note 漏掉的样本按最新一帧补积分，偶尔几次无妨（上电后由等中断转为轮询时会固定记几次）；
+   *       持续增加说明内部任务跟不上（优先级太低、ODR 太高或单帧耗时超过一个周期）。
    */
   uint32_t get_attitude_skip_count() const
   {
@@ -311,11 +322,17 @@ public:
   /**
    * @brief 姿态是否已经解算过（自 init() 起至少一帧）
    * @note 没解算过时 ImuData 的四元数是单位四元数、欧拉角是 0，不代表实际姿态；姿态控制要先等它为 true（F1）。
-   *       手动模式、Config::attitude = false 或没有陀螺仪数据就绪中断时恒为 false。
+   *       手动模式或 Config::attitude = false 时恒为 false。
    */
   bool is_attitude_ready() const
   {
     return _attitude_ready;
+  }
+
+  /** @brief 自动刷新现在是否按 tick 轮询（没收到陀螺仪数据就绪中断）；false = 由中断驱动，或还没开始刷新 */
+  bool is_polling() const
+  {
+    return _polling;
   }
 
   /* ==================== */
@@ -367,7 +384,7 @@ private:
 
   /**
    * @brief 读一帧、换算，可选解算姿态，最后一次性写回内部数据；并计数
-   * @param gyro_steps 姿态解算要积分的陀螺仪样本数；0 = 不解算（手动 update()、超时唤醒）
+   * @param gyro_steps 姿态解算要积分的陀螺仪样本数；0 = 不解算（手动 update()、这一帧还不满一个 ODR 周期）
    */
   Status refresh(uint32_t timeout_ms, uint32_t gyro_steps);
 
@@ -380,7 +397,7 @@ private:
   /** @brief 自动刷新任务入口（参数为 this） */
   static void task_entry(void *argument);
 
-  /** @brief 自动刷新任务主循环：等陀螺仪数据就绪（最多 10 ms）→ 刷新（+ 姿态）→ 通知绑定的任务 */
+  /** @brief 自动刷新任务主循环：等陀螺仪数据就绪（没有中断时按 tick 轮询）→ 刷新（+ 姿态）→ 通知绑定的任务 */
   void run();
 
   BspSpiDevice &_acc;  ///< 加速度计片选设备
@@ -414,6 +431,7 @@ private:
   volatile Status   _last_status       = Status::OK; ///< 最近一次 update() 的结果
   volatile uint32_t _attitude_skip_cnt = 0U;         ///< 姿态漏帧数
   volatile bool     _attitude_ready    = false;      ///< 自 init() 起是否解算过姿态
+  volatile bool     _polling           = false;      ///< 自动刷新是否在轮询（没有数据就绪中断）
 
   SemaphoreHandle_t _run_lock = nullptr; ///< 自动刷新任务的一次刷新与 init() 互斥（F8：重新 init 时不和正在解算的那一帧并发改 VQF / 芯片）
 

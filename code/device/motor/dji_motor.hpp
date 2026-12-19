@@ -535,7 +535,8 @@ Status DjiMotor<type, CanT>::unpack(const CanRxMsg &rx)
   // 保留双精度中间角度，避免多圈累计后单圈取模损失精度；多圈角度字段是 double，直接存（F11：原来先转 float 再存，精度还是 float）
   const double angle                  = (static_cast<double>(_total_ecd) * (2.0 * ICBSP_PI) / _param.ecd_full_range - data.param.offset) / data.param.ratio;
   data.radian_data.angle_multi_round  = angle;
-  data.radian_data.angle_single_round = static_cast<float>(std::fmod(angle, 2.0 * ICBSP_PI));
+  // 等价于 std::fmod(angle, 2π)：trunc 是一条 FPU 指令，fmod 会多链接约 1 KB 的软件实现（片内 Flash 很紧）
+  data.radian_data.angle_single_round = static_cast<float>(angle - 2.0 * ICBSP_PI * std::trunc(angle / (2.0 * ICBSP_PI)));
   if (data.radian_data.angle_single_round < 0.0f)
   {
     data.radian_data.angle_single_round += 2.0f * ICBSP_PI_F;

@@ -49,7 +49,7 @@
 #include <math.h>
 #include <stdint.h>
 
-#include "algorithm/matrix.hpp"
+#include "algorithm/math/matrix.hpp"
 #include "service/system/status_code.hpp" // 统一状态码（不依赖 RTOS，A6）
 
 /**
@@ -93,6 +93,12 @@ public:
    */
   Status init(const MatrixF32<X_DIM, Y_DIM> &omega0 = MatrixF32<X_DIM, Y_DIM>());
 
+  /** @brief init() 是否成功过 */
+  bool is_initialized() const
+  {
+    return _init;
+  }
+
   /* ==================== */
   /* ==================== 计算接口 ==================== */
 
@@ -113,6 +119,15 @@ public:
 
   /** @brief 协方差重置为 p0·I（参数保留）；参数突变后想加快重新收敛时调用 */
   void reset_covariance();
+
+  /**
+   * @brief 改写参数估计 Ω，协方差 P 与计数不变
+   * @param omega 新的参数估计
+   * @return OK=已改写；NOT_INIT=init() 没成功过；BAD_ARG=含 NaN / inf，不改写
+   * @note 用于参数投影（带约束的 RLS）：update() 后把 Ω 投影回可行域再写回，否则只拒绝不可行的估计时，
+   *       内部估计可以一直停在可行域外，后面的数据都在修正一个不会被采用的解。
+   */
+  Status set_omega(const MatrixF32<X_DIM, Y_DIM> &omega);
 
   /* ==================== */
   /* ==================== 数据接口 ==================== */
@@ -291,6 +306,21 @@ template <uint32_t X_DIM, uint32_t Y_DIM>
 void Rls<X_DIM, Y_DIM>::reset_covariance()
 {
   _p = MatrixF32<X_DIM, X_DIM>::identity() * _config.p0;
+}
+
+template <uint32_t X_DIM, uint32_t Y_DIM>
+Status Rls<X_DIM, Y_DIM>::set_omega(const MatrixF32<X_DIM, Y_DIM> &omega)
+{
+  if (!_init)
+  {
+    return Status::NOT_INIT;
+  }
+  if (!all_finite(omega))
+  {
+    return Status::BAD_ARG;
+  }
+  _omega = omega;
+  return Status::OK;
 }
 
 template <uint32_t X_DIM, uint32_t Y_DIM>
