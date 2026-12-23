@@ -147,7 +147,7 @@
       "needs": [{ "key": "bus", "kind": "can", "title": "所在 CAN 总线" }],
       "switches": ["ICBSP_CAN_RX_ENABLE"],
       "params": [
-        { "key": "model", "title": "型号", "type": "enum", "values": ["J4310", "J4340P", "J4340P_V11", "J8009P", "UNKNOWN"], "default": "J4340P" },
+        { "key": "model", "title": "型号", "type": "enum", "values": ["J4310_V11", "J4310_V12", "J4340P", "J4340P_V11", "J8009P", "UNKNOWN"], "default": "J4340P" },
         { "key": "can_id", "title": "CAN_ID（与 DJI 电机同总线时避开 0x01~0x0B、0xFE、0xFF、0x00）", "type": "int", "min": 1, "max": 255, "default": 16, "hex": true },
         { "key": "master_id", "title": "MST_ID（反馈帧 ID，每台不同）", "type": "int", "min": 1, "max": 2046, "default": 32, "hex": true },
         { "key": "mode", "title": "驱动器控制模式", "type": "enum", "values": ["MIT", "POS_VEL", "VEL"], "default": "MIT" }

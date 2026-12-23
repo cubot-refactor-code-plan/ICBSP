@@ -107,7 +107,8 @@ enum class DmState : uint8_t
 enum class DmModel : uint8_t
 {
   UNKNOWN = 0, ///< 不限型号：不按峰值扭矩限幅，dm_model_info() 全 0
-  J4310,       ///< DM-J4310-2EC V1.2（也用于 J4310P，见上）
+  J4310_V11,   ///< DM-J4310-2EC V1.1
+  J4310_V12,   ///< DM-J4310-2EC V1.2（也用于 J4310P，见上）
   J4340P,      ///< DM-J4340P-2EC（说明书 V1.2）
   J4340P_V11,  ///< DM-J4340P-2EC V1.1（说明书 V1.4，峰值扭矩更大）
   J8009P,      ///< DM-J8009P-2EC 与 V1.1（两版参数相同，只差编码器位数）
@@ -129,8 +130,10 @@ constexpr DmModelInfo dm_model_info(DmModel model)
 {
   switch (model)
   {
-    case DmModel::J4310:
-      return {"DM-J4310-2EC", 10.0f, 3.5f, 12.5f, 200.0f, 450.0f};
+    case DmModel::J4310_V11:
+      return {"DM-J4310-2EC v1.1", 10.0f, 3.0f, 7.0f, 200.0f, 450.0f};
+    case DmModel::J4310_V12:
+      return {"DM-J4310-2EC v1.2", 10.0f, 3.5f, 12.5f, 200.0f, 450.0f};
     case DmModel::J4340P:
       return {"DM-J4340P-2EC", 40.0f, 9.0f, 27.0f, 52.5f, 100.0f};
     case DmModel::J4340P_V11:
