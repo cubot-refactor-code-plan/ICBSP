@@ -26,20 +26,20 @@
 // 宿主工程没在 CubeMX 里开 UART（HAL_UART_MODULE_ENABLED 未定义）时，本模块整体不参与编译
 #ifdef HAL_UART_MODULE_ENABLED
 
-#include "bsp/bsp_uart.hpp"
-#include "device/motor/emmv5_protocol.hpp"
-#include "service/monitor/online_check.hpp"
-#include "service/system/state_tree.hpp" // bus_state()：默认树的总线节点
-#include "service/system/status.hpp"
-#include "service/system/system.hpp"     // sys_state
+#  include "bsp/bsp_uart.hpp"
+#  include "device/motor/emmv5_protocol.hpp"
+#  include "service/monitor/online_check.hpp"
+#  include "service/system/state_tree.hpp" // bus_state()：默认树的总线节点
+#  include "service/system/status.hpp"
+#  include "service/system/system.hpp" // sys_state
 
-#include "FreeRTOS.h" // IWYU pragma: keep
-#include "semphr.h"   // IWYU pragma: keep（总线互斥锁）
-#include "task.h"
+#  include "FreeRTOS.h" // IWYU pragma: keep
+#  include "semphr.h"   // IWYU pragma: keep（总线互斥锁）
+#  include "task.h"
 
-#include <stddef.h>
-#include <stdint.h>
-#include <string.h> // memcpy
+#  include <stddef.h>
+#  include <stdint.h>
+#  include <string.h> // memcpy
 
 
 /**
@@ -55,8 +55,8 @@ private:
   /* ==================== 内部常量 ==================== */
 
   static constexpr size_t   UART_BUFFER_SIZE  = Uart::TX_CAPACITY; ///< 跟随串口实例的发送缓冲（BspUartT 的 TX_SIZE；原来写死 128）
-  static constexpr size_t   MAX_MOTORS        = 8U;   ///< 组内最大电机数
-  static constexpr uint16_t ONLINE_TIMEOUT_MS = 100U; ///< 超过 100 ms 无有效应答判离线
+  static constexpr size_t   MAX_MOTORS        = 8U;                ///< 组内最大电机数
+  static constexpr uint16_t ONLINE_TIMEOUT_MS = 100U;              ///< 超过 100 ms 无有效应答判离线
 
   ///< 单帧入队等待上限：921600 下 13 B ≈ 0.14 ms，20 ms 足够；缓冲卡死时返回 TIMEOUT，不无限挂住调用任务
   static constexpr uint32_t TX_TIMEOUT_MS = 20U;
@@ -80,9 +80,9 @@ public:
    */
   struct Config
   {
-    Uart            &uart;                                  ///< bsp_uart 实例引用
-    uint8_t          addr[MAX_MOTORS] = {};                 ///< 地址表（1~255，0 = 结尾）
-    emmv5::Checksum  checksum         = emmv5::Checksum::FIXED_6B; ///< 校验方式，必须和驱动器菜单 Checksum 一致（XOR 未实测，见 emmv5_protocol.hpp）
+    Uart           &uart;                                         ///< bsp_uart 实例引用
+    uint8_t         addr[MAX_MOTORS] = {};                        ///< 地址表（1~255，0 = 结尾）
+    emmv5::Checksum checksum         = emmv5::Checksum::FIXED_6B; ///< 校验方式，必须和驱动器菜单 Checksum 一致（XOR 未实测，见 emmv5_protocol.hpp）
   };
 
   /* ==================== */
@@ -155,11 +155,14 @@ public:
   ///< 速度模式（rpm 0~5000，accel 0~255）
   Status set_velocity(uint8_t addr, emmv5::Direction dir, uint16_t rpm, uint8_t accel);
 
-  ///< 位置模式（pulses 带符号；绝对模式按 32 位补码写入）
+  ///< 位置模式（相对模式用非负 pulses + dir；绝对模式按 32 位补码写入；mode 支持 0/1/2）
   Status set_position(uint8_t addr, emmv5::Direction dir, uint16_t rpm, uint8_t accel, int32_t pulses, emmv5::PositionMode mode);
 
-  ///< 取最近一次 MMCL 总帧的字节（调试用；未发送过时长度 0）
+  ///< 取最近一次 MMCL 总帧的字节（调试用；返回内部缓冲指针，调用方自行保证不并发修改）
   const uint8_t *get_last_multi_frame(size_t &len) const;
+
+  ///< 加锁拷贝最近一次 MMCL 总帧到 out（返回拷贝字节数；调试/对账用）
+  size_t copy_last_multi_frame(uint8_t *out, size_t capacity) const;
 
   ///< 设置快速位置模式的运动参数
   Status set_quick_position_params(uint8_t addr, uint16_t rpm, uint8_t accel, emmv5::PositionMode mode);
@@ -179,13 +182,52 @@ public:
   ///< 解除某个电机的堵转保护
   Status clear_protection(uint8_t addr);
 
+  ///< 重启电机（Y42，08 97）
+  Status reset_motor(uint8_t addr);
+
   ///< 修改控制模式（0=关闭 1=开环 2=闭环 3=脉冲/方向）
   Status set_control_mode(uint8_t addr, bool store, uint8_t mode);
 
+  /* ==================== */
+  /* ==================== 原点回零 ==================== */
+
+  ///< 设置单圈回零的零点位置（store=true 存 flash）
+  Status origin_set_zero(uint8_t addr, bool store);
+
+  ///< 触发回零（sync=多机同步标志，默认 false）
+  Status origin_trigger_return(uint8_t addr, emmv5::OriginMode mode, bool sync = false);
+
+  ///< 强制中断并退出回零
+  Status origin_interrupt(uint8_t addr);
+
+  ///< 读取回零参数（应答由 receive_raw() 或上层解析）
+  Status origin_read_params(uint8_t addr);
+
   /**
-   * @brief 读取一次系统参数
-   * @note 本类只解析 `CurrentPosition`（0x36）与 `StatusFlag`（0x3A）；
-   *       其余参数的应答会被 update() 丢弃。
+   * @brief 修改回零参数
+   * @param addr             电机地址
+   * @param store            是否存 flash
+   * @param mode             回零模式
+   * @param dir              回零方向
+   * @param rpm              回零速度（0~5000 RPM）
+   * @param timeout_ms       回零超时（ms）
+   * @param stall_rpm        碰撞检测转速（RPM）
+   * @param stall_current_ma 碰撞检测电流（mA）
+   * @param stall_time_ms    碰撞检测时间（ms）
+   * @param power_on_trigger 上电自动触发回零
+   */
+  Status origin_modify_params(uint8_t addr, bool store, emmv5::OriginMode mode, emmv5::Direction dir, uint16_t rpm, uint32_t timeout_ms, uint16_t stall_rpm, uint16_t stall_current_ma, uint16_t stall_time_ms, bool power_on_trigger);
+
+  ///< 读取碰撞回零返回角度（X42S/Y42；应答由 receive_raw() 读取）
+  Status origin_read_collision_angle(uint8_t addr);
+
+  ///< 修改碰撞回零返回角度（X42S/Y42；angle 单位 0.1°）
+  Status origin_modify_collision_angle(uint8_t addr, bool store, uint16_t angle_0p1deg);
+
+  /**
+   * @brief 读取一次系统参数（18 项参数码都可发）
+   * @note 本类自动解析的只有 `CurrentPosition`（0x36）与 `StatusFlag`（0x3A）；
+   *       其余参数可用 receive_raw() 读取原始应答后由上层解析/填入 EmmV5Data。
    */
   Status read(uint8_t addr, emmv5::SystemParam param);
 
@@ -229,6 +271,39 @@ public:
   ///< 追加「立即停止」子命令
   Status queue_stop(uint8_t addr);
 
+  ///< 追加「当前位置清零」子命令
+  Status queue_zero_position(uint8_t addr);
+
+  ///< 追加「解除堵转保护」子命令
+  Status queue_clear_protection(uint8_t addr);
+
+  ///< 追加「重启电机（Y42）」子命令
+  Status queue_reset_motor(uint8_t addr);
+
+  ///< 追加「读取系统参数」子命令
+  Status queue_read(uint8_t addr, emmv5::SystemParam param);
+
+  ///< 追加「设置单圈零点」子命令
+  Status queue_origin_set_zero(uint8_t addr, bool store);
+
+  ///< 追加「触发回零」子命令
+  Status queue_origin_trigger_return(uint8_t addr, emmv5::OriginMode mode, bool sync = false);
+
+  ///< 追加「中断回零」子命令
+  Status queue_origin_interrupt(uint8_t addr);
+
+  ///< 追加「读取回零参数」子命令
+  Status queue_origin_read_params(uint8_t addr);
+
+  ///< 追加「修改回零参数」子命令
+  Status queue_origin_modify_params(uint8_t addr, bool store, emmv5::OriginMode mode, emmv5::Direction dir, uint16_t rpm, uint32_t timeout_ms, uint16_t stall_rpm, uint16_t stall_current_ma, uint16_t stall_time_ms, bool power_on_trigger);
+
+  ///< 追加「读取碰撞回零返回角度」子命令
+  Status queue_origin_read_collision_angle(uint8_t addr);
+
+  ///< 追加「修改碰撞回零返回角度」子命令
+  Status queue_origin_modify_collision_angle(uint8_t addr, bool store, uint16_t angle_0p1deg);
+
   /* ==================== */
   /* ==================== 接收 ==================== */
 
@@ -264,6 +339,17 @@ public:
   bool take_status(uint8_t addr, uint8_t &out);
 
   /**
+   * @brief 取走某台电机最近解析出的系统参数快照（读后清标志）
+   * @param addr 电机地址
+   * @param out  解析结果（EmmV5Data：位置/速度/电压/电流/温度/状态/回零/引脚等）
+   * @return true=自上次 take_data() 后有新的参数应答；false=无新数据或地址不在组内
+   *
+   * @note 自动解析由 ParamScanner 完成，支持的应答格式见 emmv5_protocol.hpp；
+   *       回零参数(0x22)、碰撞角度(0x3F) 等未包含的应答仍用 receive_raw() 读取。
+   */
+  bool take_data(uint8_t addr, EmmV5Data &out);
+
+  /**
    * @brief 某台电机最近 100 ms 内是否收到过有效应答
    * @param addr 电机地址
    * @return true=在线；false=超时或地址不在组内
@@ -286,8 +372,24 @@ public:
    * @note **必须由外部任务周期调用**，且整个组只允许一个任务调：
    *       接收缓冲区只能有一个消费者。本类不建任务、不隐藏优先级。
    * @note 只有**第一块**用 timeout_ms 等；后续块一律 0，把已到的字节一次排空。
+   * @note 与 receive_raw() 通过内部接收互斥量串行：若另一任务正在 receive_raw()，
+   *       本次 update() 直接返回 0（不阻塞/不抢字节）。
    */
   uint32_t update(uint32_t timeout_ms = 0U);
+
+  /**
+   * @brief 从串口直接读取原始字节（不解析；用于读取回零参数/系统参数等自定义应答）
+   * @param buffer     接收缓冲
+   * @param size       缓冲大小（> 0）
+   * @param received   实际读到字节数（可 nullptr）
+   * @param timeout_ms 等待超时（ms）
+   * @return OK=读到数据；NOT_INIT=未 init；BAD_ARG=buffer 为空或 size 为 0；TIMEOUT=超时
+   *
+   * @warning 与 update() 共用同一个串口接收流缓冲区，内部用接收互斥量互斥：
+   *          同一时刻只允许一个消费者，拿到锁后读到的字节不会交给扫描器，需要上层自行解析。
+   * @warning 与普通参数读取一样是低层逃生口：非必要优先用 take_data()。
+   */
+  Status receive_raw(uint8_t *buffer, size_t size, size_t *received = nullptr, uint32_t timeout_ms = 100U);
 
   /* ==================== */
 private:
@@ -296,8 +398,8 @@ private:
   /**
    * @brief 单个电机的接收状态
    *
-   * @note 每个 Motor 自带三个扫描器和一个 Online 节点；节点在静态构造时自动挂到
-   *       Online 链表，在线计时由 sys_task 的 Online::update() 统一推进。
+   * @note 每个 Motor 自带四个扫描器（到位/位置/状态/系统参数）和一个 Online 节点；
+   *       节点在静态构造时自动挂到 Online 链表，在线计时由 sys_task 的 Online::update() 统一推进。
    */
   struct Motor
   {
@@ -309,7 +411,10 @@ private:
     emmv5::InPositionScanner inpos_scanner;          ///< 到位帧识别
     emmv5::PositionScanner   position_scanner;       ///< 0x36 位置应答
     emmv5::StatusScanner     status_scanner;         ///< 0x3A 状态应答
+    emmv5::ParamScanner      param_scanner;          ///< 系统参数应答 -> data
     Online                   online;                 ///< 在线判定节点
+    EmmV5Data                data;                   ///< 最近系统参数解析结果
+    bool                     data_valid     = false; ///< data 是否有未被取走的新数据
     bool                     in_position    = false; ///< 累计到位标志
     int32_t                  position       = 0;     ///< 最近一次位置
     uint8_t                  status         = 0;     ///< 最近一次状态
@@ -325,6 +430,27 @@ private:
 
   ///< 方向枚举合法性
   static bool _valid_direction(emmv5::Direction dir);
+
+  ///< 位置模式合法性（Relative / Absolute / RelativeCurrent）
+  static bool _valid_position_mode(emmv5::PositionMode mode);
+
+  ///< 回零模式合法性（Nearest / Directional / Collision / LimitSwitch）
+  static bool _valid_origin_mode(emmv5::OriginMode mode);
+
+  ///< 组合校验：运动参数（方向 + 速度）
+  static bool _valid_motion_params(emmv5::Direction dir, uint16_t rpm);
+
+  ///< 组合校验：位置模式参数（方向 + 速度 + 位置模式）
+  static bool _valid_position_params(emmv5::Direction dir, uint16_t rpm, emmv5::PositionMode mode);
+
+  ///< 组合校验：快速位置参数（速度 + 位置模式）
+  static bool _valid_quick_params(uint16_t rpm, emmv5::PositionMode mode);
+
+  ///< 组合校验：回零修改参数
+  static bool _valid_origin_modify_params(emmv5::OriginMode mode, emmv5::Direction dir, uint16_t rpm, uint16_t stall_rpm);
+
+  ///< 统一发送/入队分派（queue=false 直接发，queue=true 追加到 MMCL 缓冲）
+  Status _dispatch(uint8_t addr, const emmv5::Frame &frame, bool queue);
 
   ///< 发布位置（短临界区）
   void _publish_position(size_t index, int32_t position);
@@ -365,9 +491,10 @@ private:
   size_t  _last_frame_len = 0;  ///< 其长度
 
   SemaphoreHandle_t _bus_lock = nullptr; ///< 半双工总线递归锁；init() 创建
+  SemaphoreHandle_t _rx_lock  = nullptr; ///< 接收互斥量：update() 与 receive_raw() 互斥
 
   emmv5::Checksum _checksum = emmv5::Checksum::FIXED_6B; ///< 校验方式（Config::checksum）
-  EventState      _state;                                 ///< 本组在默认树里的节点（挂在所用串口的总线节点下，Q6）
+  EventState      _state;                                ///< 本组在默认树里的节点（挂在所用串口的总线节点下，Q6）
 
   /* ==================== */
 };
@@ -437,27 +564,57 @@ Status DeviceEmmv5GroupT<Uart>::init()
     }
   }
 
-  // 各电机的复位值与 3 个协议扫描器的初值全部在 device_emmv5_group.hpp / emmv5_protocol.hpp
-  // 的成员声明里（NSDMI），这里不再逐字段清一遍
+  // 复位接收状态与 MMCL 缓冲（重复 init 与首次 init 行为一致；见 init() 的 warning）
+  _multi_payload  = 0;
+  _last_frame_len = 0;
+  for (size_t i = 0; i < _count; i++)
+  {
+    _motor[i].inpos_scanner.reset();
+    _motor[i].position_scanner.reset();
+    _motor[i].status_scanner.reset();
+    _motor[i].param_scanner.reset();
+    _motor[i].data           = EmmV5Data {};
+    _motor[i].data_valid     = false;
+    _motor[i].in_position    = false;
+    _motor[i].position       = 0;
+    _motor[i].status         = 0;
+    _motor[i].position_valid = false;
+    _motor[i].status_valid   = false;
+  }
 
-  // 半双工总线锁：必须在 _ready 置位、第一次发送之前就存在。
+  // 半双工总线锁 + 接收互斥量：必须在 _ready 置位、第一次发送之前就存在。
   // 递归锁允许同一任务在“组装 MMCL 事务”里再调单帧发送接口而不自锁。
   if (_bus_lock == nullptr)
   {
     _bus_lock = xSemaphoreCreateRecursiveMutex();
-
-    if (_bus_lock == nullptr)
+  }
+  if (_rx_lock == nullptr)
+  {
+    _rx_lock = xSemaphoreCreateMutex();
+  }
+  if (_bus_lock == nullptr || _rx_lock == nullptr)
+  {
+    // 任一个创建失败都回滚，避免留下半初始化资源；下次 init() 可重试
+    if (_bus_lock != nullptr)
     {
-      (void)_state.init_error(Status::FULL);
-      return Status::FULL; // 堆不够
+      vSemaphoreDelete(_bus_lock);
+      _bus_lock = nullptr;
     }
+    if (_rx_lock != nullptr)
+    {
+      vSemaphoreDelete(_rx_lock);
+      _rx_lock = nullptr;
+    }
+    (void)_state.init_error(Status::FULL);
+    return Status::FULL; // 堆不够
   }
 
   for (size_t i = 0; i < _count; i++)
   {
-    _motor[i].inpos_scanner.checksum    = _checksum;
-    _motor[i].position_scanner.checksum = _checksum;
-    _motor[i].status_scanner.checksum   = _checksum;
+    _motor[i].inpos_scanner.set_checksum(_checksum);
+    _motor[i].position_scanner.set_checksum(_checksum);
+    _motor[i].status_scanner.set_checksum(_checksum);
+    _motor[i].param_scanner.set_checksum(_checksum);
     _motor[i].online.set_state(&_state); // 任意一台由在线变离线：本组节点记 TIMEOUT
   }
   (void)_state.complete_init();
@@ -475,6 +632,11 @@ DeviceEmmv5GroupT<Uart>::~DeviceEmmv5GroupT()
   {
     vSemaphoreDelete(_bus_lock);
     _bus_lock = nullptr;
+  }
+  if (_rx_lock != nullptr)
+  {
+    vSemaphoreDelete(_rx_lock);
+    _rx_lock = nullptr;
   }
 }
 
@@ -546,7 +708,8 @@ Status DeviceEmmv5GroupT<Uart>::_send_for(uint8_t addr, const emmv5::Frame &fram
     return Status::NOT_INIT;
   }
 
-  if (!_is_member(addr) || !frame.is_valid())
+  // 直接命令允许 0x00 广播（如 enable(0,true) / stop(0)）；队列子命令仍要求是组内地址
+  if (!((addr == emmv5::BROADCAST) || _is_member(addr)) || !frame.is_valid())
   {
     // frame 有效性由协议层保证：未封口 / 已溢出 / 空帧一律不发，避免把截断帧送上总线
     return Status::BAD_ARG;
@@ -607,6 +770,14 @@ Status DeviceEmmv5GroupT<Uart>::_queue_for(uint8_t addr, const emmv5::Frame &fra
 }
 
 
+/** @brief 统一发送/入队分派：直接命令走 _send_for，MMCL 子命令走 _queue_for */
+template <typename Uart>
+Status DeviceEmmv5GroupT<Uart>::_dispatch(uint8_t addr, const emmv5::Frame &frame, bool queue)
+{
+  return queue ? _queue_for(addr, frame) : _send_for(addr, frame);
+}
+
+
 /* ==================== */
 /* ==================== 直接命令 ==================== */
 
@@ -614,57 +785,57 @@ Status DeviceEmmv5GroupT<Uart>::_queue_for(uint8_t addr, const emmv5::Frame &fra
 template <typename Uart>
 Status DeviceEmmv5GroupT<Uart>::enable(uint8_t addr, bool on)
 {
-  return _send_for(addr, emmv5::enable(addr, on));
+  return _dispatch(addr, emmv5::enable(addr, on), false);
 }
 
 /** @brief 速度模式 */
 template <typename Uart>
 Status DeviceEmmv5GroupT<Uart>::set_velocity(uint8_t addr, emmv5::Direction dir, uint16_t rpm, uint8_t accel)
 {
-  if (!_valid_direction(dir) || !_valid_rpm(rpm))
+  if (!_valid_motion_params(dir, rpm))
   {
     return Status::BAD_ARG;
   }
 
-  return _send_for(addr, emmv5::velocity(addr, dir, rpm, accel));
+  return _dispatch(addr, emmv5::velocity(addr, dir, rpm, accel), false);
 }
 
 /** @brief 位置模式（方向字节 + 正幅值；相对/绝对由 mode 决定） */
 template <typename Uart>
 Status DeviceEmmv5GroupT<Uart>::set_position(uint8_t addr, emmv5::Direction dir, uint16_t rpm, uint8_t accel, int32_t pulses, emmv5::PositionMode mode)
 {
-  if (!_valid_direction(dir) || !_valid_rpm(rpm))
+  if (!_valid_position_params(dir, rpm, mode))
   {
     return Status::BAD_ARG;
   }
 
-  return _send_for(addr, emmv5::position(addr, dir, rpm, accel, pulses, mode));
+  return _dispatch(addr, emmv5::position(addr, dir, rpm, accel, pulses, mode), false);
 }
 
 /** @brief 只设快速位置参数，不产生运动 */
 template <typename Uart>
 Status DeviceEmmv5GroupT<Uart>::set_quick_position_params(uint8_t addr, uint16_t rpm, uint8_t accel, emmv5::PositionMode mode)
 {
-  if (!_valid_rpm(rpm))
+  if (!_valid_quick_params(rpm, mode))
   {
     return Status::BAD_ARG;
   }
 
-  return _send_for(addr, emmv5::quick_position_params(addr, rpm, accel, mode));
+  return _dispatch(addr, emmv5::quick_position_params(addr, rpm, accel, mode), false);
 }
 
 /** @brief 快速位置（没有方向字节，方向靠脉冲符号） */
 template <typename Uart>
 Status DeviceEmmv5GroupT<Uart>::set_quick_position(uint8_t addr, int32_t pulses)
 {
-  return _send_for(addr, emmv5::quick_position(addr, pulses));
+  return _dispatch(addr, emmv5::quick_position(addr, pulses), false);
 }
 
 /** @brief 立即停止一台电机 */
 template <typename Uart>
 Status DeviceEmmv5GroupT<Uart>::stop(uint8_t addr)
 {
-  return _send_for(addr, emmv5::stop(addr));
+  return _dispatch(addr, emmv5::stop(addr), false);
 }
 
 /** @brief 广播立即停止（地址 0） */
@@ -699,14 +870,78 @@ Status DeviceEmmv5GroupT<Uart>::stop_all()
 template <typename Uart>
 Status DeviceEmmv5GroupT<Uart>::zero_position(uint8_t addr)
 {
-  return _send_for(addr, emmv5::zero_position(addr));
+  return _dispatch(addr, emmv5::zero_position(addr), false);
 }
 
 /** @brief 解除堵转保护 */
 template <typename Uart>
 Status DeviceEmmv5GroupT<Uart>::clear_protection(uint8_t addr)
 {
-  return _send_for(addr, emmv5::clear_protection(addr));
+  return _dispatch(addr, emmv5::clear_protection(addr), false);
+}
+
+/** @brief 重启电机（Y42） */
+template <typename Uart>
+Status DeviceEmmv5GroupT<Uart>::reset_motor(uint8_t addr)
+{
+  return _dispatch(addr, emmv5::reset_motor(addr), false);
+}
+
+/** @brief 设置单圈回零零点 */
+template <typename Uart>
+Status DeviceEmmv5GroupT<Uart>::origin_set_zero(uint8_t addr, bool store)
+{
+  return _dispatch(addr, emmv5::origin_set_zero(addr, store), false);
+}
+
+/** @brief 触发回零 */
+template <typename Uart>
+Status DeviceEmmv5GroupT<Uart>::origin_trigger_return(uint8_t addr, emmv5::OriginMode mode, bool sync)
+{
+  if (!_valid_origin_mode(mode))
+  {
+    return Status::BAD_ARG;
+  }
+  return _dispatch(addr, emmv5::origin_trigger_return(addr, mode, sync), false);
+}
+
+/** @brief 强制中断回零 */
+template <typename Uart>
+Status DeviceEmmv5GroupT<Uart>::origin_interrupt(uint8_t addr)
+{
+  return _dispatch(addr, emmv5::origin_interrupt(addr), false);
+}
+
+/** @brief 读取回零参数（应答需用 receive_raw() 自行读取） */
+template <typename Uart>
+Status DeviceEmmv5GroupT<Uart>::origin_read_params(uint8_t addr)
+{
+  return _dispatch(addr, emmv5::origin_read_params(addr), false);
+}
+
+/** @brief 修改回零参数 */
+template <typename Uart>
+Status DeviceEmmv5GroupT<Uart>::origin_modify_params(uint8_t addr, bool store, emmv5::OriginMode mode, emmv5::Direction dir, uint16_t rpm, uint32_t timeout_ms, uint16_t stall_rpm, uint16_t stall_current_ma, uint16_t stall_time_ms, bool power_on_trigger)
+{
+  if (!_valid_origin_modify_params(mode, dir, rpm, stall_rpm))
+  {
+    return Status::BAD_ARG;
+  }
+  return _dispatch(addr, emmv5::origin_modify_params(addr, store, mode, dir, rpm, timeout_ms, stall_rpm, stall_current_ma, stall_time_ms, power_on_trigger), false);
+}
+
+/** @brief 读取碰撞回零返回角度（应答需用 receive_raw() 自行读取） */
+template <typename Uart>
+Status DeviceEmmv5GroupT<Uart>::origin_read_collision_angle(uint8_t addr)
+{
+  return _dispatch(addr, emmv5::origin_read_collision_angle(addr), false);
+}
+
+/** @brief 修改碰撞回零返回角度 */
+template <typename Uart>
+Status DeviceEmmv5GroupT<Uart>::origin_modify_collision_angle(uint8_t addr, bool store, uint16_t angle_0p1deg)
+{
+  return _dispatch(addr, emmv5::origin_modify_collision_angle(addr, store, angle_0p1deg), false);
 }
 
 /** @brief 改控制模式（0 关闭 / 1 开环 / 2 闭环 / 3 脉冲方向） */
@@ -718,14 +953,14 @@ Status DeviceEmmv5GroupT<Uart>::set_control_mode(uint8_t addr, bool store, uint8
     return Status::BAD_ARG;
   }
 
-  return _send_for(addr, emmv5::set_control_mode(addr, store, mode));
+  return _dispatch(addr, emmv5::set_control_mode(addr, store, mode), false);
 }
 
 /** @brief 读一次系统参数（有应答，由 update() 解析） */
 template <typename Uart>
 Status DeviceEmmv5GroupT<Uart>::read(uint8_t addr, emmv5::SystemParam param)
 {
-  return _send_for(addr, emmv5::read(addr, param));
+  return _dispatch(addr, emmv5::read(addr, param), false);
 }
 
 /** @brief 请求一次 0x36 实时位置 */
@@ -754,6 +989,24 @@ const uint8_t *DeviceEmmv5GroupT<Uart>::get_last_multi_frame(size_t &len) const
   return _last_frame;
 }
 
+/** @brief 加锁拷贝最近一次 MMCL 总帧（调试/对账用） */
+template <typename Uart>
+size_t DeviceEmmv5GroupT<Uart>::copy_last_multi_frame(uint8_t *out, size_t capacity) const
+{
+  if (!_ready || out == nullptr || capacity == 0U || _bus_lock == nullptr)
+  {
+    return 0;
+  }
+  if (xSemaphoreTakeRecursive(_bus_lock, 0U) != pdTRUE)
+  {
+    return 0; // 正在发送/组帧，本次不阻塞
+  }
+  const size_t n = (_last_frame_len < capacity) ? _last_frame_len : capacity;
+  memcpy(out, _last_frame, n);
+  (void)xSemaphoreGiveRecursive(_bus_lock);
+  return n;
+}
+
 /** @brief 清空 MMCL 缓冲 */
 template <typename Uart>
 void DeviceEmmv5GroupT<Uart>::multi_clear()
@@ -775,22 +1028,25 @@ Status DeviceEmmv5GroupT<Uart>::multi_send(uint8_t target)
     return Status::NOT_INIT;
   }
 
+  // 组帧 + 发送 + 清缓冲必须是一个不可分割的总线事务：
+  // 先取锁再读 _multi_payload/写 _multi，避免并发 queue_* 在组帧期间修改缓冲
+  const Status ls = lock_bus();
+  if (ls != Status::OK)
+  {
+    return ls;
+  }
+
   if (_multi_payload == 0)
   {
+    unlock_bus();
     return Status::OK;
   }
 
   const size_t total = emmv5::build_multi_frame(target, _multi + emmv5::MULTI_PREFIX_SIZE, _multi_payload, _multi, sizeof(_multi), _checksum);
   if (total == 0)
   {
+    unlock_bus();
     return Status::BAD_ARG; // 理论上不会发生：_queue_for 已经保证整帧放得下
-  }
-
-  // 组帧 + 发送 + 清缓冲必须是一个不可分割的总线事务
-  const Status ls = lock_bus();
-  if (ls != Status::OK)
-  {
-    return ls;
   }
 
   const Status status = _uart.send(_multi, total, TX_TIMEOUT_MS, nullptr);
@@ -811,57 +1067,142 @@ Status DeviceEmmv5GroupT<Uart>::multi_send(uint8_t target)
 template <typename Uart>
 Status DeviceEmmv5GroupT<Uart>::queue_enable(uint8_t addr, bool on)
 {
-  return _queue_for(addr, emmv5::enable(addr, on));
+  return _dispatch(addr, emmv5::enable(addr, on), true);
 }
 
 /** @brief 追加「速度模式」子命令 */
 template <typename Uart>
 Status DeviceEmmv5GroupT<Uart>::queue_velocity(uint8_t addr, emmv5::Direction dir, uint16_t rpm, uint8_t accel)
 {
-  if (!_valid_direction(dir) || !_valid_rpm(rpm))
+  if (!_valid_motion_params(dir, rpm))
   {
     return Status::BAD_ARG;
   }
 
-  return _queue_for(addr, emmv5::velocity(addr, dir, rpm, accel));
+  return _dispatch(addr, emmv5::velocity(addr, dir, rpm, accel), true);
 }
 
 /** @brief 追加「位置模式」子命令 */
 template <typename Uart>
 Status DeviceEmmv5GroupT<Uart>::queue_position(uint8_t addr, emmv5::Direction dir, uint16_t rpm, uint8_t accel, int32_t pulses, emmv5::PositionMode mode)
 {
-  if (!_valid_direction(dir) || !_valid_rpm(rpm))
+  if (!_valid_position_params(dir, rpm, mode))
   {
     return Status::BAD_ARG;
   }
 
-  return _queue_for(addr, emmv5::position(addr, dir, rpm, accel, pulses, mode));
+  return _dispatch(addr, emmv5::position(addr, dir, rpm, accel, pulses, mode), true);
 }
 
 /** @brief 追加「快速位置参数」子命令 */
 template <typename Uart>
 Status DeviceEmmv5GroupT<Uart>::queue_quick_position_params(uint8_t addr, uint16_t rpm, uint8_t accel, emmv5::PositionMode mode)
 {
-  if (!_valid_rpm(rpm))
+  if (!_valid_quick_params(rpm, mode))
   {
     return Status::BAD_ARG;
   }
 
-  return _queue_for(addr, emmv5::quick_position_params(addr, rpm, accel, mode));
+  return _dispatch(addr, emmv5::quick_position_params(addr, rpm, accel, mode), true);
 }
 
 /** @brief 追加「快速位置」子命令 */
 template <typename Uart>
 Status DeviceEmmv5GroupT<Uart>::queue_quick_position(uint8_t addr, int32_t pulses)
 {
-  return _queue_for(addr, emmv5::quick_position(addr, pulses));
+  return _dispatch(addr, emmv5::quick_position(addr, pulses), true);
 }
 
 /** @brief 追加「立即停止」子命令 */
 template <typename Uart>
 Status DeviceEmmv5GroupT<Uart>::queue_stop(uint8_t addr)
 {
-  return _queue_for(addr, emmv5::stop(addr));
+  return _dispatch(addr, emmv5::stop(addr), true);
+}
+
+/** @brief 追加「当前位置清零」子命令 */
+template <typename Uart>
+Status DeviceEmmv5GroupT<Uart>::queue_zero_position(uint8_t addr)
+{
+  return _dispatch(addr, emmv5::zero_position(addr), true);
+}
+
+/** @brief 追加「解除堵转保护」子命令 */
+template <typename Uart>
+Status DeviceEmmv5GroupT<Uart>::queue_clear_protection(uint8_t addr)
+{
+  return _dispatch(addr, emmv5::clear_protection(addr), true);
+}
+
+/** @brief 追加「重启电机（Y42）」子命令 */
+template <typename Uart>
+Status DeviceEmmv5GroupT<Uart>::queue_reset_motor(uint8_t addr)
+{
+  return _dispatch(addr, emmv5::reset_motor(addr), true);
+}
+
+/** @brief 追加「读取系统参数」子命令 */
+template <typename Uart>
+Status DeviceEmmv5GroupT<Uart>::queue_read(uint8_t addr, emmv5::SystemParam param)
+{
+  return _dispatch(addr, emmv5::read(addr, param), true);
+}
+
+/** @brief 追加「设置单圈零点」子命令 */
+template <typename Uart>
+Status DeviceEmmv5GroupT<Uart>::queue_origin_set_zero(uint8_t addr, bool store)
+{
+  return _dispatch(addr, emmv5::origin_set_zero(addr, store), true);
+}
+
+/** @brief 追加「触发回零」子命令 */
+template <typename Uart>
+Status DeviceEmmv5GroupT<Uart>::queue_origin_trigger_return(uint8_t addr, emmv5::OriginMode mode, bool sync)
+{
+  if (!_valid_origin_mode(mode))
+  {
+    return Status::BAD_ARG;
+  }
+  return _dispatch(addr, emmv5::origin_trigger_return(addr, mode, sync), true);
+}
+
+/** @brief 追加「中断回零」子命令 */
+template <typename Uart>
+Status DeviceEmmv5GroupT<Uart>::queue_origin_interrupt(uint8_t addr)
+{
+  return _dispatch(addr, emmv5::origin_interrupt(addr), true);
+}
+
+/** @brief 追加「读取回零参数」子命令 */
+template <typename Uart>
+Status DeviceEmmv5GroupT<Uart>::queue_origin_read_params(uint8_t addr)
+{
+  return _dispatch(addr, emmv5::origin_read_params(addr), true);
+}
+
+/** @brief 追加「修改回零参数」子命令 */
+template <typename Uart>
+Status DeviceEmmv5GroupT<Uart>::queue_origin_modify_params(uint8_t addr, bool store, emmv5::OriginMode mode, emmv5::Direction dir, uint16_t rpm, uint32_t timeout_ms, uint16_t stall_rpm, uint16_t stall_current_ma, uint16_t stall_time_ms, bool power_on_trigger)
+{
+  if (!_valid_origin_modify_params(mode, dir, rpm, stall_rpm))
+  {
+    return Status::BAD_ARG;
+  }
+  return _dispatch(addr, emmv5::origin_modify_params(addr, store, mode, dir, rpm, timeout_ms, stall_rpm, stall_current_ma, stall_time_ms, power_on_trigger), true);
+}
+
+/** @brief 追加「读取碰撞回零返回角度」子命令 */
+template <typename Uart>
+Status DeviceEmmv5GroupT<Uart>::queue_origin_read_collision_angle(uint8_t addr)
+{
+  return _dispatch(addr, emmv5::origin_read_collision_angle(addr), true);
+}
+
+/** @brief 追加「修改碰撞回零返回角度」子命令 */
+template <typename Uart>
+Status DeviceEmmv5GroupT<Uart>::queue_origin_modify_collision_angle(uint8_t addr, bool store, uint16_t angle_0p1deg)
+{
+  return _dispatch(addr, emmv5::origin_modify_collision_angle(addr, store, angle_0p1deg), true);
 }
 
 
@@ -872,7 +1213,13 @@ Status DeviceEmmv5GroupT<Uart>::queue_stop(uint8_t addr)
 template <typename Uart>
 uint32_t DeviceEmmv5GroupT<Uart>::update(uint32_t timeout_ms)
 {
-  if (!_ready)
+  if (!_ready || _rx_lock == nullptr)
+  {
+    return 0;
+  }
+
+  // 与 receive_raw() 互斥：另一消费者正在读时本次直接返回 0，不抢字节
+  if (xSemaphoreTake(_rx_lock, 0U) != pdTRUE)
   {
     return 0;
   }
@@ -897,7 +1244,37 @@ uint32_t DeviceEmmv5GroupT<Uart>::update(uint32_t timeout_ms)
     hits |= feed_rx(buf, n);
   }
 
+  (void)xSemaphoreGive(_rx_lock);
   return hits;
+}
+
+/** @brief 从串口直接读取原始字节（不喂扫描器；与 update() 共用同一个接收流缓冲区） */
+template <typename Uart>
+Status DeviceEmmv5GroupT<Uart>::receive_raw(uint8_t *buffer, size_t size, size_t *received, uint32_t timeout_ms)
+{
+  if (!_ready)
+  {
+    return Status::NOT_INIT;
+  }
+  if (buffer == nullptr || size == 0U)
+  {
+    return Status::BAD_ARG;
+  }
+  if (_rx_lock == nullptr)
+  {
+    return Status::NOT_INIT;
+  }
+
+  // 接收互斥量：与 update() 串行，避免两个消费者同时抢同一个流缓冲区
+  if (xSemaphoreTake(_rx_lock, uart_detail::ms_to_ticks(timeout_ms)) != pdTRUE)
+  {
+    return Status::TIMEOUT;
+  }
+
+  // 不在这里取总线锁：接收应答时通常由调用方用 lock_bus() 包住“发命令 + 收应答”整个事务
+  const Status st = _uart.receive(buffer, size, timeout_ms, received);
+  (void)xSemaphoreGive(_rx_lock);
+  return st;
 }
 
 /** @brief 一块字节喂给组内每台电机的三个扫描器，并刷新在线计时 */
@@ -935,6 +1312,18 @@ uint32_t DeviceEmmv5GroupT<Uart>::feed_rx(const uint8_t *data, size_t size)
     if (_motor[i].status_scanner.feed(_motor[i].addr, data, size, status))
     {
       _publish_status(i, status);
+      alive = true;
+    }
+
+    // 系统参数应答解析到 Motor::data（位置/状态也可能由这里重复解析，结果一致）
+    // 先复制一份快照给解析器，命中后在短临界区内整体发布，避免 take_data() 读到半更新字段
+    EmmV5Data parsed = _motor[i].data;
+    if (_motor[i].param_scanner.feed(_motor[i].addr, data, size, parsed))
+    {
+      taskENTER_CRITICAL();
+      _motor[i].data       = parsed;
+      _motor[i].data_valid = true;
+      taskEXIT_CRITICAL();
       alive = true;
     }
 
@@ -1006,6 +1395,32 @@ bool DeviceEmmv5GroupT<Uart>::take_status(uint8_t addr, uint8_t &out)
   return valid;
 }
 
+/** @brief 取走一台最近解析出的系统参数快照（读后清标志） */
+template <typename Uart>
+bool DeviceEmmv5GroupT<Uart>::take_data(uint8_t addr, EmmV5Data &out)
+{
+  if (!_ready)
+  {
+    return false;
+  }
+
+  const size_t index = index_of(addr);
+  if (index >= _count)
+  {
+    return false;
+  }
+
+  taskENTER_CRITICAL();
+  const bool valid = _motor[index].data_valid;
+  if (valid)
+  {
+    out                      = _motor[index].data;
+    _motor[index].data_valid = false;
+  }
+  taskEXIT_CRITICAL();
+  return valid;
+}
+
 /** @brief 最近 ONLINE_TIMEOUT_MS 内是否收到过有效应答 */
 template <typename Uart>
 bool DeviceEmmv5GroupT<Uart>::is_online(uint8_t addr) const
@@ -1071,6 +1486,49 @@ bool DeviceEmmv5GroupT<Uart>::_valid_direction(emmv5::Direction dir)
   return (dir == emmv5::Direction::CW) || (dir == emmv5::Direction::CCW);
 }
 
+/** @brief 位置模式是否合法 */
+template <typename Uart>
+bool DeviceEmmv5GroupT<Uart>::_valid_position_mode(emmv5::PositionMode mode)
+{
+  return (mode == emmv5::PositionMode::Relative) || (mode == emmv5::PositionMode::Absolute) || (mode == emmv5::PositionMode::RelativeCurrent);
+}
+
+/** @brief 回零模式是否合法 */
+template <typename Uart>
+bool DeviceEmmv5GroupT<Uart>::_valid_origin_mode(emmv5::OriginMode mode)
+{
+  return (mode == emmv5::OriginMode::Nearest) || (mode == emmv5::OriginMode::Directional) || (mode == emmv5::OriginMode::Collision)
+         || (mode == emmv5::OriginMode::LimitSwitch);
+}
+
+/** @brief 运动参数组合校验 */
+template <typename Uart>
+bool DeviceEmmv5GroupT<Uart>::_valid_motion_params(emmv5::Direction dir, uint16_t rpm)
+{
+  return _valid_direction(dir) && _valid_rpm(rpm);
+}
+
+/** @brief 位置模式参数组合校验 */
+template <typename Uart>
+bool DeviceEmmv5GroupT<Uart>::_valid_position_params(emmv5::Direction dir, uint16_t rpm, emmv5::PositionMode mode)
+{
+  return _valid_direction(dir) && _valid_rpm(rpm) && _valid_position_mode(mode);
+}
+
+/** @brief 快速位置参数组合校验 */
+template <typename Uart>
+bool DeviceEmmv5GroupT<Uart>::_valid_quick_params(uint16_t rpm, emmv5::PositionMode mode)
+{
+  return _valid_rpm(rpm) && _valid_position_mode(mode);
+}
+
+/** @brief 回零修改参数组合校验 */
+template <typename Uart>
+bool DeviceEmmv5GroupT<Uart>::_valid_origin_modify_params(emmv5::OriginMode mode, emmv5::Direction dir, uint16_t rpm, uint16_t stall_rpm)
+{
+  return _valid_origin_mode(mode) && _valid_direction(dir) && _valid_rpm(rpm) && _valid_rpm(stall_rpm);
+}
+
 /** @brief 只查该台的累计到位标志，不清零 */
 template <typename Uart>
 bool DeviceEmmv5GroupT<Uart>::is_in_position(size_t index) const
@@ -1114,6 +1572,7 @@ uint32_t DeviceEmmv5GroupT<Uart>::take_in_position()
 }
 
 /* ==================== */
+
 
 #endif // HAL_UART_MODULE_ENABLED
 

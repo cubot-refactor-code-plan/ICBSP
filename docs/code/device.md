@@ -17,7 +17,7 @@
 | `motor/dm_motor.hpp` | 达妙 J4310 / J4340P / J8009P（MIT / 位置速度 / 速度） | `BspCanT`、`CanRxNodeT` | `DmMotor<CanT>`、`DmModel`、`DmMotorFeedback` |
 | `motor/device_motor.hpp/.cpp` | 直流减速电机 + 编码器 + PID | `BspPwm`、`BspEncoder`、`PID` | `DeviceMotor` |
 | `motor/device_emmv5_group.hpp` | Emm_V5 步进闭环（一条 485 上多个地址） | `BspUartT`、`emmv5_protocol` | `DeviceEmmv5GroupT<Uart>` |
-| `motor/emmv5_protocol.hpp/.cpp` | Emm_V5 帧编解码（纯函数，不碰 HAL / bsp） | — | `emmv5::Frame`、`*Scanner` |
+| `motor/emmv5_protocol.hpp` | Emm_V5 帧编解码（header-only inline，纯函数，不碰 HAL / bsp） | — | `emmv5::Frame`、`*Scanner`、`ParamScanner` |
 | `sensor/device_bmi088.hpp/.cpp` | BMI088 IMU + VQF 姿态 | `BspSpiDevice`、`VQF` | `DeviceBmi088`、`Bmi088RawData` |
 | `sensor/device_wt102.hpp` | WT102 单轴陀螺仪（Z 轴加速度 / 角速度 / 航向角） | `BspUartT` | `DeviceWt102T<Uart>` |
 | `remote/device_r9ds.hpp` | R9DS 遥控接收机（SBUS） | `BspUartT` | `DeviceR9dsT<Uart>` |
@@ -116,16 +116,37 @@ DeviceMotor::PID_TARGET | DeviceMotor::PID_FEEDBACK | DeviceMotor::PID_OUTPUT | 
 Status enable(uint8_t addr, bool on);
 Status set_velocity(uint8_t addr, emmv5::Direction dir, uint16_t rpm, uint8_t accel);
 Status set_position(uint8_t addr, emmv5::Direction dir, uint16_t rpm, uint8_t accel,
-                    int32_t pulses, emmv5::PositionMode mode);
+                    int32_t pulses, emmv5::PositionMode mode); // mode: 0=相对上一目标 1=绝对 2=相对当前位置
 Status stop(uint8_t addr);
+
+// 触发动作 / 回零（从旧单机版恢复）
+Status reset_motor(uint8_t addr);
+Status origin_set_zero(uint8_t addr, bool store);
+Status origin_trigger_return(uint8_t addr, emmv5::OriginMode mode, bool sync = false);
+Status origin_interrupt(uint8_t addr);
+Status origin_read_params(uint8_t addr);
+Status origin_modify_params(uint8_t addr, bool store, emmv5::OriginMode mode, emmv5::Direction dir,
+                            uint16_t rpm, uint32_t timeout_ms, uint16_t stall_rpm,
+                            uint16_t stall_current_ma, uint16_t stall_time_ms, bool power_on_trigger);
+Status origin_read_collision_angle(uint8_t addr);
+Status origin_modify_collision_angle(uint8_t addr, bool store, uint16_t angle_0p1deg);
+
+// 原始应答 / MMCL（新增 queue_*：清零、清堵转、重启、read、全部回零命令）
+Status receive_raw(uint8_t *buffer, size_t size, size_t *received = nullptr, uint32_t timeout_ms = 100U);
 ```
 
 `lock_bus()` / `unlock_bus()` 用于多条指令的原子性（多任务共用一条 485 时必须包起来）。
 每一帧的字节由 `device/motor/emmv5_protocol.hpp` 负责，设备层只管「发给谁、发什么参数、等不等回复」。
 
-- 回复的读取：`take_position()` / `take_status()` / `take_in_position()` **读完就清**（`take_`，N33）；`is_in_position(i)` / `is_online(addr)` 只查不清。
+- 回复的读取：`take_position()` / `take_status()` / `take_data()` / `take_in_position()` **读完就清**（`take_`，N33）；`is_in_position(i)` / `is_online(addr)` 只查不清。
+- `EmmV5Data`（系统参数快照）：`ParamScanner` 按应答功能码自动解析（电压/电流/编码器/脉冲/位置/速度/温度/状态/回零/引脚等），`take_data()` 取走最近快照；`0x22` 回零参数、`0x3F` 碰撞角度留给 `receive_raw()`。
+- 接收互斥：`update()` 与 `receive_raw()` 内部通过接收互斥量串行，`update()` 不阻塞等待（另一消费者占用时返回 0）；`receive_raw()` 拿到锁后读到的字节不会交给扫描器。
+- `PositionMode::RelativeCurrent(2)` 部分 Y42 固件支持，旧固件可能当绝对模式，确认驱动器版本后使用；相对模式 `set_position` 用非负 `pulses` + `dir`，绝对模式按 32 位补码。
 - 校验方式：`Config::checksum` 必须和驱动器菜单 Checksum 一致，支持 `emmv5::Checksum::FIXED_6B`（默认）和 `XOR`（**未实测**；回复帧两种都接受，因为说明书没写回复用哪种）。CRC-8 没有实现（说明书没给参数）。
 - 帧缓冲跟随串口实例的 `TX_SIZE`（`BspUartT::TX_CAPACITY`），MMCL 子命令最多 `TX_SIZE − 5` 字节。
+- 调试：`get_last_multi_frame()` 返回内部缓冲指针（不并发时用）；`copy_last_multi_frame()` 加锁拷贝。
+- 结构：Emm_V5 只有两个 header-only 文件：`device_emmv5_group.hpp`（设备 + 模板实现）与 `emmv5_protocol.hpp`（协议 inline 实现），没有 `.cpp` 和 `detail/`；扫描器共用 `emmv5::SlidingWindow<N>`。
+- 已修复：`PositionScanner`/`StatusScanner` 同块粘连多帧丢帧；`multi_send()` 组帧/发送竞态；重复 `init()` 未复位扫描器/MMCL 缓冲；直接命令拒绝广播地址；`PositionMode` 非法枚举未校验。
 
 **帧编解码（`motor/emmv5_protocol`）**
 
@@ -146,7 +167,8 @@ MMCL 总帧：地址(1) + 0xAA(1) + 总长度(2, 大端，含头尾) + 子命令
 
 ```cpp
 emmv5::Frame f = emmv5::enable(addr, true);               // 也有 velocity / position / stop / zero_position /
-                                                           // clear_protection / set_control_mode / quick_position* / read
+                                                           // clear_protection / reset_motor / set_control_mode /
+                                                           // quick_position* / origin_* / read
 f.apply_checksum(emmv5::Checksum::XOR);                    // 驱动器菜单选了 XOR 时
 if (f.is_valid()) { uart.send(f.data, f.size); }
 size_t n = emmv5::build_multi_frame(emmv5::BROADCAST, sub, sub_len, out, sizeof(out));  // MMCL 总帧；0 = 放不下
@@ -155,9 +177,10 @@ size_t n = emmv5::build_multi_frame(emmv5::BROADCAST, sub, sub_len, out, sizeof(
 解析回复（流式）：回复是「到位」「位置」「状态」之类的通知帧，字节流可能粘连 / 截断，所以用扫描器、不一次性解析：
 
 ```cpp
-struct InPositionScanner { void reset(); bool feed(uint8_t addr, const uint8_t *data, size_t size); };
-struct PositionScanner   { void reset(); bool feed(uint8_t addr, const uint8_t *data, size_t size, int32_t &position); };
-struct StatusScanner     { void reset(); bool feed(uint8_t addr, const uint8_t *data, size_t size, uint8_t &status); };
+struct InPositionScanner { void reset(); void set_checksum(Checksum); bool feed(uint8_t addr, const uint8_t *data, size_t size); };
+struct PositionScanner   { void reset(); void set_checksum(Checksum); bool feed(uint8_t addr, const uint8_t *data, size_t size, int32_t &position); };
+struct StatusScanner     { void reset(); void set_checksum(Checksum); bool feed(uint8_t addr, const uint8_t *data, size_t size, uint8_t &status); };
+struct ParamScanner      { void reset(); void set_checksum(Checksum); bool feed(uint8_t addr, const uint8_t *data, size_t size, EmmV5Data &out); };
 
 emmv5::PositionScanner scanner;
 if (scanner.feed(addr, buf, len, position)) { /* 凑满一帧：更新该地址的当前位置 */ }

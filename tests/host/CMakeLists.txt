@@ -2,7 +2,7 @@
 #
 #   cmake -S tests/host -B build/host && cmake --build build/host && ctest --test-dir build/host --output-on-failure
 #
-# 只编 algorithm/ 里纯计算的源文件（vqf 是第三方代码，不在这里测）。
+# 编 algorithm/ 的纯计算源文件和 header-only 的 emmv5_protocol 协议测试（vqf 是第三方代码，不在这里测）。
 cmake_minimum_required(VERSION 3.22)
 project(icbsp_host_tests CXX)
 
@@ -21,6 +21,7 @@ add_executable(icbsp_host_tests
 )
 target_include_directories(icbsp_host_tests PRIVATE ${ICBSP_CODE})
 target_compile_options(icbsp_host_tests PRIVATE -Wall -Wextra -Wshadow -Werror)
+
 
 enable_testing()
 add_test(NAME algorithm COMMAND icbsp_host_tests)
