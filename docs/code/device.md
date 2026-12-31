@@ -9,7 +9,7 @@
 
 ## 1. 文件清单
 
-目录按设备种类分：`motor/`、`sensor/`、`remote/`、`actuator/`。只有头文件的是模板（按总线实例类型实例化）。
+目录按设备种类分：`motor/`、`sensor/`、`remote/`、`input/`、`actuator/`、`screen/`。只有头文件的是模板（按总线实例类型实例化）。
 
 | 文件 | 设备 | 依赖 | 关键类型 |
 | --- | --- | --- | --- |
@@ -26,6 +26,7 @@
 | `actuator/device_servo.hpp/.cpp` | 舵机（脉宽控制） | `BspPwm` | `DeviceServo` |
 | `actuator/device_buzzer.hpp/.cpp` | 无源蜂鸣器 | `BspPwm` | `DeviceBuzzer` |
 | `screen/iic_oled.hpp/.cpp` | I²C OLED 显示屏（SSD1306，常见 0.96 寸 128×64） | 宿主 CubeMX 的 `I2C_HandleTypeDef` | `IicOled` |
+| `screen/dm_lcd.hpp/.cpp` | DM-MC02 板载 ST7789 240×280 SPI LCD（四方向）+ 五向键 ADC（PA5/ADC1_INP19） | `BspSpi`（TX-only + DMA）、`BspGpio`、宿主 CubeMX 的 `ADC_HandleTypeDef`（H7） | `DmLcd`、`DmLcd::Rotation`、`DmLcd::Key`、`DmLcd::KeyState` |
 
 设备类的构造都不是 constexpr（构造时就要绑外设、查参数）：实例推荐定义在宿主 `board_cfg.cpp`、头文件里 `extern`；下面示例里写成 `inline` 的也能用（动态初始化，只初始化一次）。`init()` 在 `board_init()` 里逐个 `ICBSP_CHECK`。
 
@@ -312,6 +313,68 @@ if (oled.is_ready()) {
 - 显存 `_gram[144][8]`（列寻址，实际只用 0~127 列 / 0~7 页），`set_pixel()` 越界会自动丢弃。
 - 方向不对用 `init(..., Rotation::ROT_180/MIRROR_X/MIRROR_Y)`；单个字形反了用 `set_font_flip()`。
 - 字模 `font_8x16[95][16]` 在 `fort.h`（ASCII 32~126）。
+
+---
+
+## 5.6 screen/ — DM-MC02 LCD（`screen/dm_lcd`）
+
+**DM-MC02 板载 ST7789 240×280 SPI LCD + LCD 扩展口五向按键 ADC 的设备驱动（仅 STM32H7）。**
+只提供显示绘图接口和按键状态（`update_key()` / `key_state()`），不包含箭头页面、测试或性能统计等上层逻辑。
+显示方向在**实例化时由 `Config::rotation` 传入**（不在宏里写死），也支持运行时 `set_rotation()` 切换。
+
+### 硬件资源与引脚（必须按此配置）
+
+| 资源 | 配置 / 引脚 | 说明 |
+| --- | --- | --- |
+| LCD SPI | **SPI1**，Master，Mode 3，34.375 MHz，**`2LINES_TXONLY`** | 只发不收；`Master Keep IO State = Enable` |
+| LCD 引脚 | SCK=PB3、MOSI=PD7、CS=PE15、DC=PD10、RES=PB11、BLK=PB10 | MISO=PB4 未使用；CS/DC/RES/BLK 由 `Config` 传入 `BspGpio::Config` |
+| LCD DMA | **必须 DMA**：SPI1_TX → **DMA1_Stream0**（Normal、Byte、MemInc） | 开 `DMA1_Stream0_IRQn` 与 `SPI1_IRQn`，优先级 ≥ 5；`init()` 会拒绝未开 DMA 或非 `tx_only` 的 `BspSpi` |
+| DMA 内存 | `bsp_spi1` 与 `DmLcd` 实例都放 **`.dma_buffer`** | `DmLcd::_buf[1024]` 作为刷屏缓冲，AXI SRAM 零拷贝 DMA |
+| 五向键 ADC | **PA5 = ADC1_INP19**（12-bit、单端、软件触发、单次转换） | CubeMX 开 ADC1 Channel 19、PA5 Analog；`init()` 检查 12-bit 并运行时覆盖采样时间 **810.5 cycles** + 偏移校准；ADC2 不需要 |
+| 按键参数 | 16 次平均、连续 2 次一致去抖 | 实测码值：无 4090 / 右 3280 / 左 2465 / 上 1640 / 上右 1492 / 上左 1300 / 下 820 / 下右 782 / 下左 721 / 中 0，阈值可在 `KeyConfig` 调 |
+
+**显示方向（横竖 × 2）**：
+
+| `DmLcd::Rotation` | 分辨率 | MADCTL | GRAM 偏移 |
+| --- | --- | --- | --- |
+| `PORTRAIT` | 240×280 | `0xC0` | y+20 |
+| `LANDSCAPE_CCW` | 280×240 | `0x60` | x+20（画面逆时针 90°） |
+| `PORTRAIT_180` | 240×280 | `0x00` | y+20 |
+| `LANDSCAPE_CW` | 280×240 | `0xA0` | x+20（画面顺时针 90°） |
+
+```cpp
+// board_cfg.cpp：方向在实例化时填，不在宏里定死；DmLcd 与 bsp_spi1 都要放 .dma_buffer
+inline ICBSP_DMA_BUFFER(bsp_spi1) BspSpi bsp_spi1({.hspi = &hspi1, .use_dma = true, .dma_threshold = 16U, .tx_only = true});
+
+ICBSP_DMA_BUFFER(lcd) DmLcd lcd(bsp_spi1, {
+  .cs       = {LCD_CS_GPIO_Port, LCD_CS_Pin},   // PE15
+  .dc       = {LCD_DC_GPIO_Port, LCD_DC_Pin},   // PD10
+  .res      = {LCD_RES_GPIO_Port, LCD_RES_Pin}, // PB11
+  .blk      = {LCD_BLK_GPIO_Port, LCD_BLK_Pin}, // PB10
+  .rotation = DmLcd::Rotation::LANDSCAPE_CCW,   // 初始方向：实例化时由用户填
+  .hadc     = &hadc1,                           // 五向键 ADC：PA5/ADC1_INP19
+});
+
+// 任务里（调度器启动后；init 会等 ~260 ms 复位/Sleep Out，不能用 board_init 里的 BASEPRI 场景）
+ICBSP_CHECK(lcd.init() == Status::OK);
+for (;;) {
+  (void)lcd.update_key();     // 采 16 次平均 + 分类 + 2 次去抖，更新 key_state()
+  const DmLcd::KeyState &ks = lcd.key_state();
+  // 页面由上层（如宿主测试任务）用显示接口自行绘制：
+  // lcd.show_string(x, y, DmLcd::key_name(ks.key), ...); lcd.show_int_num(..., ks.raw, 5, ...);
+  vTaskDelay(pdMS_TO_TICKS(100));
+}
+// 运行时切方向（切完调用方按新 width()/height() 重绘）：
+// (void)lcd.set_rotation(DmLcd::Rotation::PORTRAIT);
+// 绘图接口全部返回 Status：fill / draw_point / draw_line / draw_rectangle / draw_circle /
+// show_char / show_string / show_int_num / show_float_num(1) / show_hex_num / show_picture
+```
+
+- 依赖：`HAL_SPI_MODULE_ENABLED && HAL_ADC_MODULE_ENABLED && HAL_GPIO_MODULE_ENABLED && ICBSP_SERIES_H7`；非 H7 不编译本类。
+- `init()` 可重复调用；失败时 `is_initialized()` 为 false，错误码区分 `NOT_INIT / BAD_ARG / TIMEOUT / IO_ERROR / BUSY`。
+- 按键接口：`update_key()` 采样 + 阈值分类 + 去抖；`key_state()` 返回 `{key, raw, min, max, ok}`；
+  `key()` 取当前方向/组合键；`key_name()` 给 ASCII 名称；`reset_key_state()` 清空统计。
+- 非线程安全；绘图与按键接口只能在任务上下文由一个任务调用。方向切换、引脚和阈值都在 `Config` 里配置，不需要改源码宏。
 
 ---
 

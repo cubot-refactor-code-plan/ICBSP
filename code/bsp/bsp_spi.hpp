@@ -249,6 +249,12 @@ public:
     return _tx_only;
   }
 
+  /** @brief 是否启用了 DMA（Config::use_dma） */
+  bool is_dma_enabled() const
+  {
+    return _use_dma;
+  }
+
   /** @brief 读诊断计数 */
   Diag get_diag() const;
 

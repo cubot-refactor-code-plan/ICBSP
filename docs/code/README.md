@@ -13,7 +13,7 @@
 | ------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------- | --------------------------- |
 | `code/bsp/`       | 一个外设怎么初始化、怎么收发：CAN（FDCAN）、UART、SPI、PWM、GPIO、Key、Encoder、DWT；`bsp_series.hpp`（按系列选 HAL 头）、`bsp_dma_buffer.hpp`（`.dma_buffer` 段宏） | 帧格式、设备语义                             | [bsp.md](bsp.md)             |
 | `code/service/`   | `system/`：库入口、EventState 与默认状态树、故障记录、配置检查、newlib 锁；`comm/`：CAN 收发节点；`monitor/`：在线检查；`definition/`：电机 / IMU 数据定义         | 具体设备协议                                 | [service.md](service.md)     |
-| `code/device/`    | `motor/`：DJI 电机、达妙电机、直流电机、Emm_V5（含帧编解码 `emmv5_protocol`）；`sensor/`：BMI088、WT102；`remote/`：R9DS、ET08；`actuator/`：舵机、蜂鸣器              | 硬件时序细节（交给 bsp）                     | [device.md](device.md)       |
+| `code/device/`    | `motor/`：DJI 电机、达妙电机、直流电机、Emm_V5（含帧编解码 `emmv5_protocol`）；`sensor/`：BMI088、WT102；`remote/`：R9DS、ET08；`actuator/`：舵机、蜂鸣器；`screen/`：IicOled、DmLcd（SPI LCD + 五向键 ADC） | 硬件时序细节（交给 bsp）                     | [device.md](device.md)       |
 | `code/algorithm/` | PID、四元数 PID、四元数、VQF、矩阵、RLS                                                                                                                                    | 与硬件无关，不碰 HAL / RTOS                  | [algorithm.md](algorithm.md) |
 | `code/tasks/`     | 三个库任务的任务体：sys / can_rx / can_tx                                                                                                                                  | 任务创建（在 `service/system/system.cpp`） | [tasks.md](tasks.md)         |
 
