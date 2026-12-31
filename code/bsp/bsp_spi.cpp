@@ -44,7 +44,7 @@ extern "C"
 {
   /**
    * @brief DMA 全双工传输完成（SPI EOT 中断里由 HAL 调用）
-   * @note 只处理 ICBSP_SPI_INSTANCES 清单里的实例，清单外的 SPI 直接忽略。
+   * @note 按 ICBSP_SPI_INSTANCES 清单分发，清单外的 SPI 转给 icbsp_unhandled_spi_txrx_cplt()。
    */
   void HAL_SPI_TxRxCpltCallback(SPI_HandleTypeDef *hspi)
   {
@@ -63,6 +63,32 @@ extern "C"
     else
     {
       icbsp_unhandled_spi_txrx_cplt(hspi);
+    }
+
+    portYIELD_FROM_ISR(xHigherPriorityTaskWoken);
+  }
+
+  /**
+   * @brief DMA 只发传输完成（HAL_SPI_Transmit_DMA 的 EOT 中断里由 HAL 调用）
+   * @note 按 ICBSP_SPI_INSTANCES 清单分发，清单外的 SPI 转给 icbsp_unhandled_spi_tx_cplt()。
+   */
+  void HAL_SPI_TxCpltCallback(SPI_HandleTypeDef *hspi)
+  {
+    BaseType_t xHigherPriorityTaskWoken = pdFALSE;
+    if (false)
+    {
+    }
+
+#  define X(name)                                       \
+    else if (hspi == name.get_handle())                     \
+    {                                                   \
+      name.on_txrx_cplt_isr(&xHigherPriorityTaskWoken); \
+    }
+    ICBSP_SPI_INSTANCES(X)
+#  undef X
+    else
+    {
+      icbsp_unhandled_spi_tx_cplt(hspi);
     }
 
     portYIELD_FROM_ISR(xHigherPriorityTaskWoken);
@@ -93,6 +119,10 @@ extern "C"
 
   // 清单外 SPI 的回调转调：默认空，宿主定义同名强函数即可（对比评估 N30）
   __attribute__((weak)) void icbsp_unhandled_spi_txrx_cplt(SPI_HandleTypeDef *hspi)
+  {
+    (void)hspi;
+  }
+  __attribute__((weak)) void icbsp_unhandled_spi_tx_cplt(SPI_HandleTypeDef *hspi)
   {
     (void)hspi;
   }
@@ -157,17 +187,48 @@ Status BspSpi::init()
   {
     return Status::BAD_ARG;
   }
-  if (_use_dma)
+
+  // 方向要和 CubeMX 一致：全双工用 2LINES；TX-only 在 H7 用 2LINES_TXONLY（F4 没有该枚举，按 1LINE/2LINES 放行）
+  if (_tx_only)
   {
-    // 没链接 DMA 时 HAL_SPI_TransmitReceive_DMA() 直接返回错误，提前拒绝，免得运行时每次大传输都失败
-    if (_hspi->hdmarx == nullptr || _hspi->hdmatx == nullptr)
+#if ICBSP_SERIES_H7
+    if (_hspi->Init.Direction != SPI_DIRECTION_2LINES_TXONLY)
     {
       return Status::BAD_ARG;
     }
-    // 弹跳缓冲是对象成员，DMA 直接读写：实例必须放进 .dma_buffer
-    if (!icbsp_dma_reachable(_tx_bounce, _hspi->hdmatx) || !icbsp_dma_reachable(_rx_bounce, _hspi->hdmarx))
+#else
+    if (_hspi->Init.Direction == SPI_DIRECTION_2LINES_RXONLY)
     {
       return Status::BAD_ARG;
+    }
+#endif
+  }
+  else if (_hspi->Init.Direction != SPI_DIRECTION_2LINES)
+  {
+    return Status::BAD_ARG;
+  }
+
+  if (_use_dma)
+  {
+    // 没链接 DMA 时 HAL_SPI_Transmit*_DMA() 直接返回错误，提前拒绝，免得运行时每次大传输都失败
+    // 弹跳缓冲是对象成员，DMA 直接读写：实例必须放进 .dma_buffer
+    if (_tx_only)
+    {
+      if (_hspi->hdmatx == nullptr || !icbsp_dma_reachable(_tx_bounce, _hspi->hdmatx))
+      {
+        return Status::BAD_ARG;
+      }
+    }
+    else
+    {
+      if (_hspi->hdmarx == nullptr || _hspi->hdmatx == nullptr)
+      {
+        return Status::BAD_ARG;
+      }
+      if (!icbsp_dma_reachable(_tx_bounce, _hspi->hdmatx) || !icbsp_dma_reachable(_rx_bounce, _hspi->hdmarx))
+      {
+        return Status::BAD_ARG;
+      }
     }
   }
 
@@ -243,6 +304,16 @@ Status BspSpi::transfer_locked(const uint8_t *tx, uint8_t *rx, size_t len, uint3
     return Status::NOT_INIT;
   }
 
+  // TX-only 总线没有接收通道：rx 为空时转成只发（BspSpiDevice 的 write_reg 也走这里）；带 rx 直接拒绝
+  if (_tx_only)
+  {
+    if (rx != nullptr)
+    {
+      return Status::NOT_SUPPORTED;
+    }
+    return transmit_locked(tx, len, timeout_ms);
+  }
+
   const bool use_dma = _use_dma && len >= _dma_threshold && scheduler_running();
 
   // 每个方向单独决定：调用方缓冲能直接用（轮询总能用，DMA 要在 DMA 可达内存里）就直接用，
@@ -291,6 +362,61 @@ Status BspSpi::transfer_locked(const uint8_t *tx, uint8_t *rx, size_t len, uint3
   return Status::OK;
 }
 
+/**
+ * @note 只发；片选由调用方全程保持。分段与全双工一样依赖 CubeMX 的 MasterKeepIOState=ENABLE。
+ */
+Status BspSpi::transmit_locked(const uint8_t *tx, size_t len, uint32_t timeout_ms)
+{
+  if (tx == nullptr || len == 0U)
+  {
+    return Status::BAD_ARG;
+  }
+  if (!_init)
+  {
+    return Status::NOT_INIT;
+  }
+
+  const bool use_dma = _use_dma && len >= _dma_threshold && scheduler_running();
+  if (!use_dma)
+  {
+    size_t done = 0U;
+    while (done < len)
+    {
+      const size_t seg = (len - done > HAL_MAX_SEGMENT) ? HAL_MAX_SEGMENT : (len - done);
+      const Status st  = transmit_poll(tx + done, seg, timeout_ms);
+      if (st != Status::OK)
+      {
+        return st;
+      }
+      done += seg;
+    }
+    return Status::OK;
+  }
+
+  // 发送缓冲能直连就用（零拷贝）；DTCM 等 DMA 访问不到的缓冲按弹跳缓冲大小分段
+  const bool   tx_direct = icbsp_dma_reachable(tx, _hspi->hdmatx);
+  const size_t max_seg   = tx_direct ? HAL_MAX_SEGMENT : ICBSP_SPI_DMA_BUFFER_SIZE;
+  size_t       done      = 0U;
+  while (done < len)
+  {
+    const size_t   seg    = (len - done > max_seg) ? max_seg : (len - done);
+    const uint8_t *seg_tx = tx + done;
+    if (!tx_direct)
+    {
+      memcpy(_tx_bounce, tx + done, seg);
+      seg_tx      = _tx_bounce;
+      _bounce_cnt = _bounce_cnt + 1U;
+    }
+    const Status st = transmit_dma(seg_tx, seg, timeout_ms);
+    if (st != Status::OK)
+    {
+      return st;
+    }
+    done += seg;
+  }
+  return Status::OK;
+}
+
 Status BspSpi::transfer_poll(const uint8_t *tx, uint8_t *rx, size_t len, uint32_t timeout_ms)
 {
   const HAL_StatusTypeDef hs = HAL_SPI_TransmitReceive(_hspi, tx, rx, static_cast<uint16_t>(len), timeout_ms);
@@ -317,6 +443,61 @@ Status BspSpi::transfer_dma(const uint8_t *tx, uint8_t *rx, size_t len, uint32_t
 
   if (HAL_SPI_TransmitReceive_DMA(_hspi, tx, rx, static_cast<uint16_t>(len)) != HAL_OK)
   {
+    _error_cnt = _error_cnt + 1U;
+    return Status::IO_ERROR;
+  }
+
+  if (xSemaphoreTake(_done, ms_to_ticks(timeout_ms)) != pdTRUE)
+  {
+    // 停掉 DMA 与 SPI，句柄回到 READY；中止过程中若有完成 / 错误回调进来，信号量在下一次开始前清掉
+    (void)HAL_SPI_Abort(_hspi);
+    _timeout_cnt = _timeout_cnt + 1U;
+    return Status::TIMEOUT;
+  }
+
+  if (_xfer_error)
+  {
+    return Status::IO_ERROR; // error_cnt 已在错误回调里累加
+  }
+  _dma_cnt = _dma_cnt + 1U;
+  return Status::OK;
+}
+
+Status BspSpi::transmit_poll(const uint8_t *tx, size_t len, uint32_t timeout_ms)
+{
+  const HAL_StatusTypeDef hs = HAL_SPI_Transmit(_hspi, tx, static_cast<uint16_t>(len), timeout_ms);
+  if (hs == HAL_OK)
+  {
+    _poll_cnt = _poll_cnt + 1U;
+    return Status::OK;
+  }
+  if (hs == HAL_TIMEOUT)
+  {
+    // HAL 超时返回时已关掉 SPE、句柄回到 READY，下一次可以直接用
+    _timeout_cnt = _timeout_cnt + 1U;
+    return Status::TIMEOUT;
+  }
+  if (hs == HAL_BUSY)
+  {
+    return Status::BUSY;
+  }
+  _error_cnt = _error_cnt + 1U;
+  return Status::IO_ERROR;
+}
+
+Status BspSpi::transmit_dma(const uint8_t *tx, size_t len, uint32_t timeout_ms)
+{
+  // 清掉上一次可能残留的完成信号（例如超时后才到的完成中断）
+  (void)xSemaphoreTake(_done, 0U);
+  _xfer_error = false;
+
+  const HAL_StatusTypeDef hs = HAL_SPI_Transmit_DMA(_hspi, tx, static_cast<uint16_t>(len));
+  if (hs != HAL_OK)
+  {
+    if (hs == HAL_BUSY)
+    {
+      return Status::BUSY;
+    }
     _error_cnt = _error_cnt + 1U;
     return Status::IO_ERROR;
   }
@@ -402,6 +583,11 @@ Status BspSpiDevice::transaction(const uint8_t *head, size_t head_len, size_t sk
   if (!_init)
   {
     return Status::NOT_INIT;
+  }
+  // TX-only 总线不能读；提前拒绝，避免把命令/地址先发出去之后才发现没有接收通道
+  if (_bus.is_tx_only() && (rx != nullptr || skip > 0U))
+  {
+    return Status::NOT_SUPPORTED;
   }
 
   Status st = _bus.lock(timeout_ms);

@@ -15,11 +15,18 @@
  *          传输方式按长度自动选：短于 Config::dma_threshold 的直接 HAL 轮询（几个字节时 DMA 的启动、中断、
  *          任务切换开销比传输本身还大）；不短于阈值的走 DMA，调用任务阻塞在完成信号量上，CPU 让给别的任务。
  *
+ *          方向：Config::tx_only = false 为全双工（transfer_locked 用 HAL_SPI_TransmitReceive*）；
+ *          tx_only = true 为只发不收（HAL_SPI_Transmit / HAL_SPI_Transmit_DMA，对应 CubeMX 的
+ *          SPI_DIRECTION_2LINES_TXONLY，H7）。TX-only 总线上 transfer_locked(tx, nullptr, len) 会
+ *          转给 transmit_locked()，所以 BspSpiDevice 的写寄存器接口仍可用；带 rx 的读接口返回 NOT_SUPPORTED。
+ *
  * @note 用法：
  *
  *   // 1) 总线实例写在板级配置里：句柄 + 是否用 DMA + DMA 阈值（字节）。
  *   //    用 DMA 时实例必须放进 .dma_buffer（实例里有弹跳缓冲，H7 的 DMA1 / DMA2 访问不到 DTCM）
  *   inline ICBSP_DMA_BUFFER(bsp_spi2) BspSpi bsp_spi2({.hspi = &hspi2, .use_dma = true, .dma_threshold = 16U}); // board_cfg.hpp
+ *   //    TX-only（如 SPI LCD）：CubeMX 把该 SPI 配成 2LINES_TXONLY，并只配 TX DMA + SPI 全局中断
+ *   inline ICBSP_DMA_BUFFER(bsp_spi1) BspSpi bsp_spi1({.hspi = &hspi1, .use_dma = true, .dma_threshold = 16U, .tx_only = true});
  *
  *   // 2) 片选设备：总线 + {片选端口, 片选引脚, 读标志位, 读时地址后的空字节数}
  *   BspSpiDevice bmi088_acc_spi(bsp_spi2, {GYRO_ACC_CS_GPIO_Port, GYRO_ACC_CS_Pin, 0x80U, 1U});
@@ -38,14 +45,16 @@
  *
  *   // 5) 一次片选内要分几步、中间还要做判断的事务：自己持锁、自己控片选
  *   bsp_spi2.lock();  dev 片选拉低 → bsp_spi2.transfer_locked(...) ×n → 片选拉高;  bsp_spi2.unlock();
+ *   //    TX-only 总线（如 LCD 的命令/参数之间切 DC）用 transmit_locked()：
+ *   bsp_spi1.lock();  CS 拉低 → transmit_locked(&cmd, 1) → 切 DC → transmit_locked(params, n) → CS 拉高;  bsp_spi1.unlock();
  *
  * @note 同一总线上的所有设备共用 CubeMX 里配好的 CPOL / CPHA / 速率，本驱动不按设备切换模式；
  *       模式或速率不兼容的器件请挂在不同总线上。
  * @note 不能在中断里调用任何传输接口（要取锁、要阻塞等完成）。数据就绪中断里只通知任务，由任务来读。
  * @note 调度器启动前（board_init() 里设备 init() 读写寄存器时）：一律走轮询、不取锁。
  *       此时 BASEPRI 屏蔽了可调用 FreeRTOS API 的中断（SPI / DMA 中断优先级 ≥ 5），DMA 等不到完成。
- * @note 库定义了 HAL_SPI_TxRxCpltCallback、HAL_SPI_ErrorCallback，宿主工程不能再定义。
- *       CubeMX 里（use_dma = true 时）：SPI 的 RX / TX DMA（Normal、Byte）+ SPI 全局中断，优先级 ≥ 5。
+ * @note 库定义了 HAL_SPI_TxRxCpltCallback、HAL_SPI_TxCpltCallback、HAL_SPI_ErrorCallback，宿主工程不能再定义。
+ *       CubeMX 里（use_dma = true 时）：SPI 的 RX / TX DMA（Normal、Byte）+ SPI 全局中断（TX-only 只需 TX DMA），优先级 ≥ 5。
  * @note CubeMX 里 SPI 的 MasterKeepIOState 必须为 ENABLE：一次片选内的多段传输（地址、无效字节、数据）之间 HAL 会关 SPE，
  *       不保持 IO 时 SCK 浮空，CPOL = 1 的器件会看到多余的时钟沿。
  * @note 库假定 D-Cache 关闭，DMA 缓冲不做 Cache 维护。
@@ -83,12 +92,13 @@ bool bsp_spi_is_listed(const void *self, const SPI_HandleTypeDef *hspi);
 
 /**
  * @brief 清单外 SPI 的回调转调（弱函数，默认什么也不做；实现在 bsp_spi.cpp）
- * @note 库占用了 HAL_SPI_TxRxCpltCallback / HAL_SPI_ErrorCallback，宿主不能再定义它们；
- *       不在 ICBSP_SPI_INSTANCES 里的 SPI 的这两个回调转到下面两个函数。
+ * @note 库占用了 HAL_SPI_TxRxCpltCallback / HAL_SPI_TxCpltCallback / HAL_SPI_ErrorCallback，宿主不能再定义它们；
+ *       不在 ICBSP_SPI_INSTANCES 里的 SPI 的这几个回调转到下面三个函数。
  */
 extern "C"
 {
   void icbsp_unhandled_spi_txrx_cplt(SPI_HandleTypeDef *hspi);
+  void icbsp_unhandled_spi_tx_cplt(SPI_HandleTypeDef *hspi);
   void icbsp_unhandled_spi_error(SPI_HandleTypeDef *hspi);
 }
 
@@ -98,7 +108,7 @@ extern "C"
  * @brief SPI 总线（一路 SPI 外设，主机模式）
  *
  * @note HAL 回调按 board_instances.hpp 里的 ICBSP_SPI_INSTANCES 清单逐个比对句柄，
- *       清单外的 SPI（宿主工程自己管的）直接忽略。
+ *       清单外的 SPI（宿主工程自己管的）转到 icbsp_unhandled_spi_*() 弱函数。
  */
 class BspSpi
 {
@@ -109,9 +119,10 @@ public:
   /** @brief 总线配置（聚合，可用指定初始化：{.hspi = &hspi2, .use_dma = true}） */
   struct Config
   {
-    SPI_HandleTypeDef *hspi          = nullptr; ///< SPI 句柄（CubeMX 配成全双工主机、软件 NSS）
+    SPI_HandleTypeDef *hspi          = nullptr; ///< SPI 句柄（CubeMX 配成全双工或 2LINES_TXONLY 主机、软件 NSS）
     bool               use_dma       = true;    ///< true = 不短于阈值的传输走 DMA；false = 全部轮询（CubeMX 可以不配 DMA / 中断，实例也不必放 .dma_buffer）
     uint16_t           dma_threshold = 16U;     ///< 走 DMA 的最小长度（字节）；更短的轮询
+    bool               tx_only       = false;   ///< true = 只发不收（CubeMX: 2LINES_TXONLY，H7；只配 TX DMA 即可），用 transmit_locked()
   };
 
   /** @brief 诊断计数：只增不减；timeout / error / lock_timeout 一切正常时应为 0 */
@@ -129,7 +140,8 @@ public:
   /* ==================== 构造与初始化 ==================== */
 
   /** @brief 只绑定配置（constexpr：board_cfg.hpp 的 inline 全局实例要常量初始化；FreeRTOS 资源推迟到 init()） */
-  constexpr BspSpi(const Config &cfg) : _hspi(cfg.hspi), _use_dma(cfg.use_dma), _dma_threshold(cfg.dma_threshold)
+  constexpr BspSpi(const Config &cfg) :
+    _hspi(cfg.hspi), _use_dma(cfg.use_dma), _dma_threshold(cfg.dma_threshold), _tx_only(cfg.tx_only)
   {
   }
 
@@ -149,7 +161,9 @@ public:
    *
    * @return OK=成功；IO_ERROR=资源创建失败；
    *         BAD_ARG=句柄为空、实例不在 ICBSP_SPI_INSTANCES 里或清单里另有实例绑了同一句柄、
-   *                 use_dma 却没链接 RX / TX DMA、use_dma 却不在 DMA 可达的内存里（没放进 .dma_buffer）
+   *                 方向与 tx_only 不一致（全双工要求 SPI_DIRECTION_2LINES；tx_only 在 H7 要求
+   *                 SPI_DIRECTION_2LINES_TXONLY）、use_dma 却没链接所需的 RX / TX DMA（tx_only 只查 TX）、
+   *                 use_dma 却不在 DMA 可达的内存里（没放进 .dma_buffer）
    */
   Status init();
 
@@ -176,24 +190,45 @@ public:
   /**
    * @brief 全双工传输一段（调用方必须已持锁，并已拉低片选；片选由调用方管）
    *
-   * @param tx         发送数据；nullptr = 发 0xFF 填充
-   * @param rx         接收缓冲；nullptr = 丢弃收到的字节
+   * @param tx         发送数据；nullptr = 发 0xFF 填充（TX-only 总线不允许 nullptr）
+   * @param rx         接收缓冲；nullptr = 丢弃收到的字节（TX-only 总线必须为 nullptr）
    * @param len        字节数（> 0）
    * @param timeout_ms 每个 DMA 段等完成的上限；轮询段同样用它作 HAL 超时
-   * @return OK=完成；BAD_ARG=len 为 0；NOT_INIT=未 init；
+   * @return OK=完成；BAD_ARG=len 为 0（或 TX-only 下 tx 为空）；NOT_INIT=未 init；
+   *         NOT_SUPPORTED=TX-only 总线传了 rx；BUSY=HAL 返回 BUSY（TX-only 转发时）；
    *         TIMEOUT=超时（已 HAL_SPI_Abort，总线可继续用）；IO_ERROR=HAL 错误（模式错误、溢出、DMA 错误等）
    *
    * @note len < dma_threshold、或 use_dma = false、或调度器未启动 → 轮询；否则 DMA。
    * @note 两个方向各自决定：DMA 时缓冲在 DMA 可达内存里就直接用（零拷贝），在 DTCM（例如任务栈、默认 .bss）
    *       就经实例里的弹跳缓冲中转；tx / rx 为空时也用弹跳缓冲（填 0xFF / 收了丢掉）。任一方向用到弹跳缓冲时
    *       按 ICBSP_SPI_DMA_BUFFER_SIZE 分段，片选全程保持，对器件来说是一整帧。
+   * @note tx_only = true 的总线上：rx == nullptr 时转调 transmit_locked()（只发），rx != nullptr 返回 NOT_SUPPORTED；
+   *       全双工总线的行为完全不变。
    */
   Status transfer_locked(const uint8_t *tx, uint8_t *rx, size_t len, uint32_t timeout_ms = ICBSP_SPI_TRANSFER_TIMEOUT_MS);
+
+  /**
+   * @brief 只发一段（不接收；调用方必须已持锁，并已拉低片选；片选由调用方管）
+   *
+   * @param tx         发送数据（不能为 nullptr）
+   * @param len        字节数（> 0）
+   * @param timeout_ms 每个 DMA 段等完成的上限；轮询段同样用它作 HAL 超时
+   * @return OK=完成；BAD_ARG=tx 为空或 len 为 0；NOT_INIT=未 init；
+   *         BUSY=HAL 返回 BUSY；TIMEOUT=超时（已 HAL_SPI_Abort，总线可继续用）；
+   *         IO_ERROR=HAL 错误（模式错误、DMA 错误等）
+   *
+   * @note 适用于 Config::tx_only = true 的总线（CubeMX 配 SPI_DIRECTION_2LINES_TXONLY），
+   *       在 tx_only = false 的全双工总线上也可用作“只发一段”（此时 DMA 仍用 TX DMA，HAL 走 HAL_SPI_Transmit_DMA）。
+   * @note len < dma_threshold、或 use_dma = false、或调度器未启动 → HAL_SPI_Transmit 轮询；否则 HAL_SPI_Transmit_DMA。
+   * @note DMA 时 tx 在 DMA 可达内存里零拷贝；不可达（如 DTCM 里的显示缓冲）按 ICBSP_SPI_DMA_BUFFER_SIZE 分段
+   *       经 _tx_bounce 中转；片选全程保持，对器件来说是一整帧。每段长度 ≤ 0xFFFF（HAL Size 为 uint16_t）。
+   */
+  Status transmit_locked(const uint8_t *tx, size_t len, uint32_t timeout_ms = ICBSP_SPI_TRANSFER_TIMEOUT_MS);
 
   /* ==================== */
   /* ==================== ISR 入口（HAL 回调按句柄查表后调用） ==================== */
 
-  /** @brief DMA 传输完成（HAL_SPI_TxRxCpltCallback）：释放完成信号量 */
+  /** @brief DMA 传输完成（HAL_SPI_TxRxCpltCallback / HAL_SPI_TxCpltCallback）：释放完成信号量 */
   void on_txrx_cplt_isr(BaseType_t *pxHigherPriorityTaskWoken);
 
   /** @brief 传输出错（HAL_SPI_ErrorCallback）：记错误并释放完成信号量，等待方返回 IO_ERROR */
@@ -206,6 +241,12 @@ public:
   SPI_HandleTypeDef *get_handle() const
   {
     return _hspi;
+  }
+
+  /** @brief 是否配置为只发不收（TX-only） */
+  bool is_tx_only() const
+  {
+    return _tx_only;
   }
 
   /** @brief 读诊断计数 */
@@ -222,12 +263,19 @@ private:
   /** @brief 一段 DMA 传输（len ≤ 0xFFFF；缓冲必须 DMA 可达）：启动后阻塞等完成信号量 */
   Status transfer_dma(const uint8_t *tx, uint8_t *rx, size_t len, uint32_t timeout_ms);
 
+  /** @brief 一段轮询只发（HAL_SPI_Transmit） */
+  Status transmit_poll(const uint8_t *tx, size_t len, uint32_t timeout_ms);
+
+  /** @brief 一段 DMA 只发（len ≤ 0xFFFF；缓冲必须 DMA 可达）：启动后阻塞等完成信号量 */
+  Status transmit_dma(const uint8_t *tx, size_t len, uint32_t timeout_ms);
+
   /** @brief 本实例是否已 init() 成功 */
   bool _init = false;
 
   SPI_HandleTypeDef *_hspi;          ///< SPI 句柄
   bool               _use_dma;       ///< 是否启用 DMA
   uint16_t           _dma_threshold; ///< 走 DMA 的最小长度（字节）
+  bool               _tx_only;       ///< 是否只发不收（TX-only）
 
   SemaphoreHandle_t _lock = nullptr; ///< 总线锁：一次片选事务内独占总线
   SemaphoreHandle_t _done = nullptr; ///< DMA 完成信号量：完成 / 错误回调里释放
@@ -256,6 +304,9 @@ private:
  *
  * @note 每个公有传输接口 = 取总线锁 → 片选拉低 → 一段或几段 transfer_locked() → 片选拉高 → 放锁，
  *       所以不同任务访问同一总线上的不同设备是安全的，片选之间不会交叠。
+ * @note TX-only 总线（BspSpi::Config::tx_only = true）只能用写接口：transfer(tx, nullptr, len)、write_reg()、
+ *       write_reg8() 走 transfer_locked(tx, nullptr, ...) 自动转只发；带 rx 的 transfer / write_then_read /
+ *       read_reg* 会直接返回 NOT_SUPPORTED（不会先发地址再报错）。
  * @note 寄存器访问约定（大多数传感器都是这样）：地址字节的 read_flag 位置 1 表示读、清 0 表示写；
  *       读时地址后面跟 read_dummy 个无效字节再出数据（BMI088 加速度计是 1，陀螺仪是 0）。
  *       不符合这个约定的器件（如 SPI Flash 的命令 + 3 字节地址）用 transfer() / write_then_read()。
@@ -304,7 +355,8 @@ public:
    * @param rx  接收缓冲；nullptr = 丢弃
    * @param len 字节数（> 0）
    * @param timeout_ms 等锁、以及每段等完成的上限
-   * @return OK；BAD_ARG=len 为 0；NOT_INIT=设备未 init；TIMEOUT=等锁或传输超时；IO_ERROR=HAL 错误
+   * @return OK；BAD_ARG=len 为 0；NOT_INIT=设备未 init；NOT_SUPPORTED=TX-only 总线传了 rx；
+   *         TIMEOUT=等锁或传输超时；IO_ERROR=HAL 错误
    */
   Status transfer(const uint8_t *tx, uint8_t *rx, size_t len, uint32_t timeout_ms = ICBSP_SPI_TRANSFER_TIMEOUT_MS);
 
@@ -316,19 +368,19 @@ public:
    * @param rx     接收缓冲，不能为 nullptr
    * @param rx_len 字节数（> 0）
    * @param timeout_ms 同 transfer()
-   * @return 同 transfer()；tx / rx 为空或长度为 0 返回 BAD_ARG
+   * @return 同 transfer()；tx / rx 为空或长度为 0 返回 BAD_ARG；TX-only 总线返回 NOT_SUPPORTED
    */
   Status write_then_read(const uint8_t *tx, size_t tx_len, uint8_t *rx, size_t rx_len, uint32_t timeout_ms = ICBSP_SPI_TRANSFER_TIMEOUT_MS);
 
   /**
    * @brief 从 reg 起连读 len 字节（地址置 read_flag，自动跳过 read_dummy 个无效字节）
-   * @return 同 transfer()；data 为空或 len 为 0 返回 BAD_ARG
+   * @return 同 transfer()；data 为空或 len 为 0 返回 BAD_ARG；TX-only 总线返回 NOT_SUPPORTED
    */
   Status read_reg(uint8_t reg, uint8_t *data, size_t len, uint32_t timeout_ms = ICBSP_SPI_TRANSFER_TIMEOUT_MS);
 
   /**
    * @brief 从 reg 起连写 len 字节（地址清 read_flag）
-   * @return 同 transfer()；data 为空或 len 为 0 返回 BAD_ARG
+   * @return 同 transfer()；data 为空或 len 为 0 返回 BAD_ARG；TX-only 总线可用（只发）
    */
   Status write_reg(uint8_t reg, const uint8_t *data, size_t len, uint32_t timeout_ms = ICBSP_SPI_TRANSFER_TIMEOUT_MS);
 

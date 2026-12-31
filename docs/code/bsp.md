@@ -129,11 +129,13 @@ BspSpiDevice bmi088_acc_spi(bsp_spi2,
     {.cs_port = ACC_CS_GPIO_Port, .cs_pin = ACC_CS_Pin, .read_flag = 0x80U, .read_dummy = 1U});
 ```
 
-- `BspSpi` 管总线：`lock()/unlock()` 互斥、`transfer_locked()` 传输；引脚 NSS 必须是**软件**模式
+- `BspSpi` 管总线：`lock()/unlock()` 互斥、`transfer_locked()` 全双工传输、`transmit_locked()` 只发；引脚 NSS 必须是**软件**模式
 - `BspSpi` 是 constexpr 构造、平凡析构，和 CAN / UART 一样写成 `board_cfg.hpp` 的 inline 实例；`init()` 可重复调用（先 `deinit()` 再重建，
-  前提是没有任务正在用这条总线），`deinit()` 中止进行中的传输并释放资源。`init()` 核对实例在 `ICBSP_SPI_INSTANCES` 里、且清单里只有它绑这个句柄，否则 `BAD_ARG`
+  前提是没有任务正在用这条总线），`deinit()` 中止进行中的传输并释放资源。`init()` 核对实例在 `ICBSP_SPI_INSTANCES` 里、且清单里只有它绑这个句柄、方向与 `tx_only` 一致，否则 `BAD_ARG`
+- **TX-only（半双工只发）**：`Config::tx_only = true`，CubeMX 配 `2LINES_TXONLY`；`transmit_locked()` 走 `HAL_SPI_Transmit` / `HAL_SPI_Transmit_DMA`（按阈值选），
+  只需 TX DMA 和 `_tx_bounce` 可达（实例仍放 `.dma_buffer`）；`transfer_locked(tx, nullptr, len)` 会转成只发，带 rx 的读操作返回 `NOT_SUPPORTED`
 - `BspSpiDevice` 管片选与寄存器语义：`read_reg()` / `write_reg()` / `read_reg8()` / `write_reg8()`，
-  内部做 `select → 发命令 → dummy → 读 → deselect`
+  内部做 `select → 发命令 → dummy → 读 → deselect`（TX-only 总线上写接口可用，读接口提前返回 `NOT_SUPPORTED`）
 - `.read_flag`：读命令要或上的位（BMI088 是 `0x80`）；`.read_dummy`：读之前要先发的空字节数
 
 ### 清单外外设的回调
@@ -144,10 +146,10 @@ BspSpiDevice bmi088_acc_spi(bsp_spi2,
 | 库占用的回调 | 清单外转到 |
 | --- | --- |
 | `HAL_UARTEx_RxEventCallback` / `HAL_UART_TxCpltCallback` / `HAL_UART_ErrorCallback` | `icbsp_unhandled_uart_rx_event(huart, size)` / `icbsp_unhandled_uart_tx_cplt(huart)` / `icbsp_unhandled_uart_error(huart)` |
-| `HAL_SPI_TxRxCpltCallback` / `HAL_SPI_ErrorCallback` | `icbsp_unhandled_spi_txrx_cplt(hspi)` / `icbsp_unhandled_spi_error(hspi)` |
+| `HAL_SPI_TxRxCpltCallback` / `HAL_SPI_TxCpltCallback` / `HAL_SPI_ErrorCallback` | `icbsp_unhandled_spi_txrx_cplt(hspi)` / `icbsp_unhandled_spi_tx_cplt(hspi)` / `icbsp_unhandled_spi_error(hspi)` |
 | `HAL_FDCAN_RxFifo0Callback` / `HAL_FDCAN_TxFifoEmptyCallback` / `HAL_FDCAN_ErrorStatusCallback` | `icbsp_unhandled_fdcan_rx_fifo0(h, its)` / `icbsp_unhandled_fdcan_tx_fifo_empty(h)` / `icbsp_unhandled_fdcan_error_status(h, its)` |
 
-它们都声明在对应的 `bsp_*.hpp` 里（`extern "C"`）。库没占用的回调（例如 `HAL_UART_RxCpltCallback`、`HAL_SPI_TxCpltCallback`）宿主照常定义。
+它们都声明在对应的 `bsp_*.hpp` 里（`extern "C"`）。库没占用的回调（例如 `HAL_UART_RxCpltCallback`、`HAL_SPI_RxCpltCallback`）宿主照常定义。
 
 ### BspPwm
 
