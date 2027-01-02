@@ -257,7 +257,7 @@
         { "key": "addrs", "title": "电机地址（逗号分隔，1~255）", "type": "int_list", "min": 1, "max": 255, "default": [1] },
         { "key": "checksum", "title": "校验方式（与驱动器菜单一致）", "type": "enum", "values": ["FIXED_6B", "XOR"], "default": "FIXED_6B" }
       ],
-      "define": ["DeviceEmmv5GroupT<decltype({bus})> {name}({{.uart = {bus}, .addr = {{{addrs}}}, .checksum = emmv5::Checksum::{checksum}}});"],
+      "define": ["DeviceEmmv5GroupT<decltype({bus})> {name}({{.bus = {bus}, .addr = {{{addrs}}}, .checksum = emmv5::Checksum::{checksum}}});"],
       "extern": ["extern DeviceEmmv5GroupT<decltype({bus})> {name};"],
       "init": ["ICBSP_CHECK({name}.init() == Status::OK);"]
     },

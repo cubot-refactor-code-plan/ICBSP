@@ -10,4 +10,4 @@ DeviceBuzzer beeper(bsp_pwm_tim2_ch3);
 /// rc：R9DS 遥控接收机（SBUS）
 DeviceR9dsT<decltype(bsp_uart5)> rc(bsp_uart5);
 /// steppers：张大头 Emm_V5 步进闭环（一路串口多地址）
-DeviceEmmv5GroupT<decltype(bsp_uart8)> steppers({.uart = bsp_uart8, .addr = {1, 2, 3}, .checksum = emmv5::Checksum::XOR});
+DeviceEmmv5GroupT<decltype(bsp_uart8)> steppers({.bus = bsp_uart8, .addr = {1, 2, 3}, .checksum = emmv5::Checksum::XOR});

@@ -16,8 +16,8 @@
 | `motor/dji_motor.hpp` | DJI M3508 / M2006 / GM6020 | `BspCanT`、`CanRxNodeT`、`CanTxNodeT` | `DjiMotor<DjiMotorType, CanT>` |
 | `motor/dm_motor.hpp` | 达妙 J4310 / J4340P / J8009P（MIT / 位置速度 / 速度） | `BspCanT`、`CanRxNodeT` | `DmMotor<CanT>`、`DmModel`、`DmMotorFeedback` |
 | `motor/device_motor.hpp/.cpp` | 直流减速电机 + 编码器 + PID | `BspPwm`、`BspEncoder`、`PID` | `DeviceMotor` |
-| `motor/device_emmv5_group.hpp` | Emm_V5 步进闭环（一条 485 上多个地址） | `BspUartT`、`emmv5_protocol` | `DeviceEmmv5GroupT<Uart>` |
-| `motor/emmv5_protocol.hpp` | Emm_V5 帧编解码（header-only inline，纯函数，不碰 HAL / bsp） | — | `emmv5::Frame`、`*Scanner`、`ParamScanner` |
+| `motor/device_emmv5_group.hpp` | Emm_V5 步进闭环（UART / CAN 多地址，Emm 固件） | `BspUartT` / `BspCanT`、`CanRxNodeT`、`emmv5_protocol` | `DeviceEmmv5GroupT<Bus>` |
+| `motor/emmv5_protocol.hpp` | Emm_V5 帧编解码 + CAN 分包（header-only inline，纯函数，不碰 HAL / bsp） | — | `emmv5::Frame`、`CanPacket`、`*Scanner`、`ParamScanner` |
 | `sensor/device_bmi088.hpp/.cpp` | BMI088 IMU + VQF 姿态 | `BspSpiDevice`、`VQF` | `DeviceBmi088`、`Bmi088RawData` |
 | `sensor/device_wt102.hpp` | WT102 单轴陀螺仪（Z 轴加速度 / 角速度 / 航向角） | `BspUartT` | `DeviceWt102T<Uart>` |
 | `remote/device_r9ds.hpp` | R9DS 遥控接收机（SBUS） | `BspUartT` | `DeviceR9dsT<Uart>` |
@@ -108,60 +108,99 @@ DeviceMotor::PID_TARGET | DeviceMotor::PID_FEEDBACK | DeviceMotor::PID_OUTPUT | 
 **为什么设备不持有串口**：波形发给上位机是调试需求，不是电机的一部分。App 拿 `get_pid_frame()` 组好的缓冲
 用哪个串口发都行，换传输方式也不用改设备。
 
-### DeviceEmmv5GroupT&lt;Uart&gt;
+### DeviceEmmv5GroupT&lt;Bus&gt;
 
-一条 485 总线上挂多个地址的 Emm_V5：
+一条总线（UART / CAN）上挂多个地址的 Emm_V5（仅 Emm 固件）。`Bus` 可传 `BspUartT` 或 `BspCanT` 实例类型，`Config::bus` 传对应总线实例，公开接口完全共用：
+
+```cpp
+// UART（RS485 / TTL）
+inline DeviceEmmv5GroupT<decltype(bsp_uart8)> steppers_uart({.bus = bsp_uart8, .addr = {1, 2}, .checksum = emmv5::Checksum::FIXED_6B});
+// CAN（经典 CAN 扩展帧，Emm 固件）
+inline DeviceEmmv5GroupT<decltype(bsp_can1)> steppers_can({.bus = bsp_can1, .addr = {1, 2}, .checksum = emmv5::Checksum::FIXED_6B});
+// board_init()：ICBSP_CHECK(steppers_can.init() == Status::OK);
+```
 
 ```cpp
 Status enable(uint8_t addr, bool on);
-Status set_velocity(uint8_t addr, emmv5::Direction dir, uint16_t rpm, uint8_t accel);
+Status set_velocity(uint8_t addr, emmv5::Direction dir, uint16_t rpm, uint8_t accel); // rpm 0~3000
 Status set_position(uint8_t addr, emmv5::Direction dir, uint16_t rpm, uint8_t accel,
-                    int32_t pulses, emmv5::PositionMode mode); // mode: 0=相对上一目标 1=绝对 2=相对当前位置
+                    uint32_t pulses, emmv5::PositionMode mode); // pulses=幅值，方向由 dir 给出；mode: 0=相对上一目标 1=绝对 2=相对当前位置
 Status stop(uint8_t addr);
+Status stop_all();
 
-// 触发动作 / 回零（从旧单机版恢复）
+// 触发动作 / 回零（snF 固定 0，不做多电机同步触发；多机命令走 MMCL）
 Status reset_motor(uint8_t addr);
-Status origin_set_zero(uint8_t addr, bool store);
-Status origin_trigger_return(uint8_t addr, emmv5::OriginMode mode, bool sync = false);
+Status origin_set_zero(uint8_t addr, bool store); // 单圈零点：先 enable(addr,false)，人工转到零点后再发
+Status origin_trigger_return(uint8_t addr, emmv5::OriginMode mode); // mode 00~04
 Status origin_interrupt(uint8_t addr);
-Status origin_read_params(uint8_t addr);
 Status origin_modify_params(uint8_t addr, bool store, emmv5::OriginMode mode, emmv5::Direction dir,
                             uint16_t rpm, uint32_t timeout_ms, uint16_t stall_rpm,
-                            uint16_t stall_current_ma, uint16_t stall_time_ms, bool power_on_trigger);
+                            uint16_t stall_current_ma, uint16_t stall_time_ms, bool power_on_trigger); // mode 00~05
 Status origin_read_collision_angle(uint8_t addr);
 Status origin_modify_collision_angle(uint8_t addr, bool store, uint16_t angle_0p1deg);
 
-// 原始应答 / MMCL（新增 queue_*：清零、清堵转、重启、read、全部回零命令）
+// 原始应答 / MMCL（queue_*：使能、速度/位置/快速位置、停止、清零、清堵转、重启、read、回零命令）
 Status receive_raw(uint8_t *buffer, size_t size, size_t *received = nullptr, uint32_t timeout_ms = 100U);
+
+// 4 字节状态应答与回零事件（ACK / E2 / EE / 9E / 9F 等）
+bool take_reply(uint8_t addr, emmv5::Reply &out);          // 先进先出，队列深度 8
+bool take_homing_result(uint8_t addr, bool &succeeded);    // 9A 9F=true / 9A 9E=false
 ```
 
-`lock_bus()` / `unlock_bus()` 用于多条指令的原子性（多任务共用一条 485 时必须包起来）。
-每一帧的字节由 `device/motor/emmv5_protocol.hpp` 负责，设备层只管「发给谁、发什么参数、等不等回复」。
+`lock_bus()` / `unlock_bus()` 用于多条指令的原子性（UART 多任务共用一条 485、CAN 多包命令/多步事务都要包起来）。
+每一帧的字节由 `device/motor/emmv5_protocol.hpp` 负责，设备层只管「发给谁、发什么参数、走哪条总线、等不等回复」。
 
-- 回复的读取：`take_position()` / `take_status()` / `take_data()` / `take_in_position()` **读完就清**（`take_`，N33）；`is_in_position(i)` / `is_online(addr)` 只查不清。
-- `EmmV5Data`（系统参数快照）：`ParamScanner` 按应答功能码自动解析（电压/电流/编码器/脉冲/位置/速度/温度/状态/回零/引脚等），`take_data()` 取走最近快照；`0x22` 回零参数、`0x3F` 碰撞角度留给 `receive_raw()`。
-- 接收互斥：`update()` 与 `receive_raw()` 内部通过接收互斥量串行，`update()` 不阻塞等待（另一消费者占用时返回 0）；`receive_raw()` 拿到锁后读到的字节不会交给扫描器。
-- `PositionMode::RelativeCurrent(2)` 部分 Y42 固件支持，旧固件可能当绝对模式，确认驱动器版本后使用；相对模式 `set_position` 用非负 `pulses` + `dir`，绝对模式按 32 位补码。
-- 校验方式：`Config::checksum` 必须和驱动器菜单 Checksum 一致，支持 `emmv5::Checksum::FIXED_6B`（默认）和 `XOR`（**未实测**；回复帧两种都接受，因为说明书没写回复用哪种）。CRC-8 没有实现（说明书没给参数）。
-- 帧缓冲跟随串口实例的 `TX_SIZE`（`BspUartT::TX_CAPACITY`），MMCL 子命令最多 `TX_SIZE − 5` 字节。
-- 调试：`get_last_multi_frame()` 返回内部缓冲指针（不并发时用）；`copy_last_multi_frame()` 加锁拷贝。
+- 回复的读取：`take_position()` / `take_status()` / `take_data()` / `take_reply()` / `take_homing_result()` / `take_in_position()` **读完就清**（`take_`，N33）；`is_in_position(i)` / `is_online(addr)` 只查不清。
+- `EmmV5Data`（系统参数快照）：`ParamScanner` 按应答功能码自动解析（电压/电流/编码器/脉冲/位置/速度/温度/状态/回零/碰撞返回角度/引脚等），`take_data()` 取走最近快照；`0x3F` 碰撞返回角度解析到 `collision_angle_0p1deg`（单位 0.1°），不再需要 `receive_raw()`。
+- `ReplyScanner` 识别 4 字节状态应答 `addr code status checksum`（02/12/22/E2/EE/9E/9F），`take_reply()` 按顺序取走；`9A 9F`（回零完成）/`9A 9E`（回零失败）同时通过 `take_homing_result()` 提供事件。0x3A/0x3B/0x3D 的 4 字节数据帧不进入应答队列；系统参数读取功能码只把 E2/EE 当错误应答。
+- **驱动器 `Response` 默认是 `Receive`**：只返回 ACK(02)，**不会主动发送到位/回零完成的 `9F`**（要收 `FD/FC/FB 9F` 或 `9A 9F/9E` 需把驱动器 `控制命令应答` 改为 `Reached/Both/Other`）。库没有 42/48 配置命令，需面板/上位机修改。默认设置下：
+  - 位置判断用 `read(CurrentPosition)` + `take_data()`/`take_position()`；
+  - 回零判断用 `read(OriginFlag)` + `take_data()` + `emmv5::origin_state()`；
+  - `take_in_position()` / `take_homing_result()` 不会触发；`take_reply()` 仍能收到 ACK 02 或 E2/EE。
+- `InPositionScanner` 识别 `FD 9F`（位置模式）、`FC 9F`（快速位置模式，部分固件）和 `FB 9F`（X 固件兼容）三种到位帧。
+- 回零状态标志（0x3B/0x3C）用 `emmv5::origin_state(flag)`、`emmv5::origin_ready(flag)`、`emmv5::origin_has_protection_fault(flag)` 解析；`flag` 初始值 0 会解析为 Success，必须先确认收到新的 0x3B 应答且 `origin_ready()` 为 true。
+- 参数校验：`origin_modify_params()` 校验 timeout > 0、stall_current_ma 1~5000 mA、stall_time_ms > 0、mode/dir/rpm/stall_rpm；`origin_modify_collision_angle()` 只允许 0（按电流回落返回）或 20~500（2.0°~50.0°，单位 0.1°）；超范围返回 `BAD_ARG`。0x22 回读整块回零参数仍不支持。
+- **独立命令间隔/防粘包（应用层负责）**：说明书 3.5 要求每条命令后延时几毫秒，官方快速位置例程在 `Set_QPos_Params` 与 `QPos_Control` 之间延时 10 ms；本类只把每条命令放进 UART 流缓冲/CAN 发送队列，**不自动插入命令间隔、不等待 ACK**，`lock_bus()` 只保证发送顺序。应用层应在 `set_quick_position_params()` → `set_quick_position()`、`origin_modify_params()`/`origin_modify_collision_angle()` → `enable()` → `origin_trigger_return()` 等独立命令之间加 5~10 ms 延时，或用 `take_reply()` 等到 ACK(02)（非 E2/EE）再发下一条；批量多条命令请用 MMCL（`queue_*` + `multi_send()`），总帧内不要插延时。多电机同步标志 snF 固定为 0，不提供同步触发。
+- 回零前置条件：
+  - **单圈 Nearest/Directional**：先 `enable(addr,false)` 关闭使能，人工把轴转到零点位置，再 `origin_set_zero(addr,true)`（93 88 01）写零点；之后 9A 触发才按该零点回零。库不自动禁用或转动电机。
+  - **多圈 Collision**：无需限位开关；`origin_modify_params(..., OriginMode::Collision, dir, ...)` 设方向/速度/超时/检测转速电流时间，`origin_modify_collision_angle()` 设返回角度（竖直轴建议 ≥20=2.0°），再 `origin_trigger_return(addr, OriginMode::Collision)`；检测阈值按说明书 3.2.3 用实测相电流（0x27）调整。
+  - **多圈 LimitSwitch**：先在驱动器菜单/上位机把 `P_Pul` 设为 `pLR_ESI`（En/Stp 限位）或 `P_Serial` 设为 `uLR_ESI`（R/A/H、T/B/L 限位）并接好限位开关，再 `9A` 模式 3 触发；当前库没有 42/48 命令，无法在 MCU 侧配置限位复用。
+  - 9A 触发时已在零点/限位会返回 `12/22`（`take_reply` 可见），不会产生 9F。
+- **UART**：`update(timeout_ms)` 从串口流读字节并分发给扫描器；`receive_raw()` 直接读串口原始字节。两者通过接收互斥量串行。
+- **CAN**（H7 FDCAN，经典 CAN 扩展帧）：
+  - 前置条件：`ICBSP_CAN_RX_ENABLE = 1`，`init()` 必须在 `system_start()` 之前调用（CanRxNode 运行态冻结注册）。
+  - 应答方向：当前命令范围所有应答去地址后都不超过 8 字节，全部是单包（Packet 恒为 0）；`init()` 为每台电机注册 1 个 `CanRxNodeT` 精确匹配扩展 ID `(addr << 8) | 0`（`CAN_DLC_MASK_ANY`），回调在 `can_rx_task` 中补回地址字节后复用同一套扫描器，`update()` 只取走到位位图、不再读总线。
+  - 发送方向：长命令自动分包（见下方“CAN 分包”）；`position` 2 包、`origin_modify_params` 3 包、MMCL 按长度分包；短命令单包。`_bus_lock` 保证组内多包不交错，队列满/忙在 20 ms 内有限重试。
+  - `receive_raw()`：进入原始捕获模式，回调把单包应答还原成逻辑帧 `[addr, code, payload..., checksum]` 写入内部流缓冲，期间不喂扫描器；读自定义原始帧时缓冲至少能放下一帧（当前最长 9 字节）。已知参数（含 0x3F）优先用 `read()` + `take_data()`，避免与 `update()`/回调竞争。
+  - CAN 使用 `Config::checksum` 同一套逻辑帧校验（默认 `0x6B`，XOR 地址参与计算，**CAN XOR 未实测**）。
+- `PositionMode::RelativeCurrent(2)` 部分 Y42 固件支持，旧固件可能当绝对模式，确认驱动器版本后使用；`FD` 位置模式的 `pulses` 与官方 `Emm_V5_Pos_Control` 一致是 32 位无符号幅值，方向由 `dir` 给出（反向用 `dir=CCW + 正幅值`，不要传负数）；`FC` 快速位置才是有符号 `int32_t` 脉冲数。
+- `set_control_mode()` 的 mode 按说明书 5.6.7 只允许 `0=开环 / 1=闭环 FOC`；RPM 范围按说明书为 0~3000。
+- 校验方式：`Config::checksum` 必须和驱动器菜单 Checksum 一致，支持 `emmv5::Checksum::FIXED_6B`（默认，官方例程一致）和 `XOR`（**未实测**；回复帧两种都接受，因为说明书没写回复用哪种）。CRC-8 没有实现（说明书没给参数）。
+- MMCL 容量：UART 跟随 `BspUartT::TX_CAPACITY`（子命令最多 `TX_SIZE − 5` 字节）；CAN 固定 512 字节总帧缓冲（子命令最多 `512 − 5` 字节）。
+- 调试：`get_last_multi_frame()` 返回内部逻辑总帧缓冲指针（不并发时用；CAN 下为分包前的总帧）；`copy_last_multi_frame()` 加锁拷贝。
 - 结构：Emm_V5 只有两个 header-only 文件：`device_emmv5_group.hpp`（设备 + 模板实现）与 `emmv5_protocol.hpp`（协议 inline 实现），没有 `.cpp` 和 `detail/`；扫描器共用 `emmv5::SlidingWindow<N>`。
-- 已修复：`PositionScanner`/`StatusScanner` 同块粘连多帧丢帧；`multi_send()` 组帧/发送竞态；重复 `init()` 未复位扫描器/MMCL 缓冲；直接命令拒绝广播地址；`PositionMode` 非法枚举未校验。
+- 已修复：`PositionScanner`/`StatusScanner` 同块粘连多帧丢帧；`multi_send()` 组帧/发送竞态；重复 `init()` 未复位扫描器/MMCL 缓冲；直接命令拒绝广播地址；`PositionMode` 非法枚举未校验；短错误帧卡住 `ParamScanner`；`set_control_mode` 取值范围、RPM 上限与 `OriginMode` 取值按说明书校正；`0x3F` 碰撞角度解析、`9A 9F/9E` 与 ACK/E2/EE 状态应答回传、回零状态位辅助函数与回零参数范围校验；`FD` 位置模式 `clk` 改为 uint32 幅值 + dir（不再支持负数补码）；到位扫描器识别 `FD/FC/FB 9F`；移除 `9A` 同步标志参数（snF 固定 0，多机只走 MMCL）。
+- 板级示例：`user/app/test/emmv5_test.{hpp,cpp}` 提供碰撞回零测试任务（默认 CAN1、地址 1，轮询 0x3B，默认不自动触发运动；`k_trigger_homing` 改为 true 后走 4C/5C/使能/9A 流程）。
 
 **帧编解码（`motor/emmv5_protocol`）**
 
 纯函数式：没有状态机以外的成员，不 include HAL / bsp；改协议只动它，改收发方式只动设备类。
 
-帧布局（EmmV5.0 说明书第 6 章）：
+帧布局（说明书第 4~5 章，Emm 固件）：
 
 ```text
 普通命令：  地址(1) + 功能码(1) + 参数(...) + 校验(1)
 MMCL 总帧：地址(1) + 0xAA(1) + 总长度(2, 大端，含头尾) + 子命令串(N) + 校验(1)
             子命令 = 一条完整的普通命令（各自带校验字节）
+CAN 扩展帧：ID = (地址 << 8) | 包号 Packet（从 0 开始）
+            数据 = 功能码(1, 每包重复) + 最多 7 字节参数/校验分片
 ```
 
 - 地址 0x00 是广播（`emmv5::BROADCAST`）。
-- 校验默认是固定字节 `0x6B`（`Checksum::FIXED_6B`）；驱动器菜单选 XOR 时用 `Checksum::XOR`（前面全部字节的异或）。回复帧两种都接受。
+- 校验默认是固定字节 `0x6B`（`Checksum::FIXED_6B`）；驱动器菜单选 XOR 时用 `Checksum::XOR`（前面全部逻辑帧字节的异或，含地址）。回复帧两种都接受。
+- CAN 分包：逻辑帧 `[addr, code, tail...]` 把功能码之后的 `tail`（参数 + 校验）按每 7 字节切块；第 p 包数据为 `code + tail[p*7 ..]`，最多 8 字节。单包条件 `tail <= 7`。`can_packet_count(frame_size)` / `can_packet_at(frame, frame_size, index, CanPacket&)` 实现该规则，对 `Frame` 和 MMCL 缓冲都适用。
+  - 例：位置命令 `01 FD 01 0F A0 00 00 01 FA 00 00 00 6B` → ID `0x0100` 数据 `FD 01 0F A0 00 00 01 FA`，ID `0x0101` 数据 `FD 00 00 00 6B`。
+  - 当前命令范围的应答都为单包（去地址后不超过 8 字节），不需要 CAN 应答重组。
 
 组帧用现成的函数，每个返回一帧封好口的 `emmv5::Frame`（`data[]` / `size` 是成员，`is_valid()` 检查有没有溢出）：
 
@@ -409,7 +448,7 @@ for (;;) {
 | --- | --- | --- |
 | `DjiMotor` | CAN 总线节点 | 初始化失败；掉线（Online 由在线变离线）→ `TIMEOUT` |
 | `DmMotor` | CAN 总线节点 | 初始化失败；掉线 → `TIMEOUT`；反馈进入故障态 → `IO_ERROR` |
-| `DeviceEmmv5GroupT` | 串口总线节点 | 初始化失败；任一台电机掉线 → `TIMEOUT` |
+| `DeviceEmmv5GroupT` | UART / CAN 总线节点（按 `Bus` 类型） | 初始化失败；任一台电机掉线 → `TIMEOUT` |
 | `DeviceR9dsT` | 串口总线节点 | 初始化失败；掉线 → `TIMEOUT`（判据在设备层：帧超时 + 失联位 + 连续丢帧，见下方约定） |
 | `DeviceEt08T` | 串口总线节点 | 同 `DeviceR9dsT` |
 | `DeviceWt102T` | 串口总线节点 | 初始化失败；掉线 → `TIMEOUT`（判据 = `Online` 节点） |
@@ -452,3 +491,4 @@ for (;;) {
 | Emm_V5 偶发丢回复 | 用「读一次就解析」而不是扫描器，遇到半帧就丢 |
 | Emm_V5 位置值跳变 | `PositionScanner` 的 `addr` 传错，把别的电机回复当成自己的 |
 | Emm_V5 多任务抢 485 | 扫描器状态被两个任务共享；应在 `DeviceEmmv5GroupT` 上 `lock_bus()` |
+| Emm_V5 CAN 收不到应答 | 确认 `ICBSP_CAN_RX_ENABLE = 1`、`init()` 在 `system_start()` 前、驱动器通讯端口切到 CAN 且速率/地址/校验方式与 `Config` 一致；CAN 帧必须是扩展帧 |

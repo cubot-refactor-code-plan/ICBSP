@@ -62,7 +62,7 @@ void board_init(void)
   //      ICBSP_CHECK(chassis_lf.init() == Status::OK);   // DjiMotor<DjiMotorType::M3508, ...>（CAN）
   //      ICBSP_CHECK(yaw_motor.init() == Status::OK);    // DmMotor<...>（CAN，达妙）
   //      ICBSP_CHECK(servo_yaw.init() == Status::OK);    // DeviceServo（PWM 舵机）
-  //      ICBSP_CHECK(stepper.init() == Status::OK);      // DeviceEmmv5GroupT<...>（串口，张大头 Emm_V5 步进）
+  //      ICBSP_CHECK(stepper.init() == Status::OK);      // DeviceEmmv5GroupT<...>（UART/CAN，张大头 Emm_V5 步进）
   //
   //    它们必须在所用总线的 init() 之后、system_start() 之前（原因见文件头第 3、4 条）。
   //    CAN 设备 init() 返回 FULL 通常意味着节点名额不够：
